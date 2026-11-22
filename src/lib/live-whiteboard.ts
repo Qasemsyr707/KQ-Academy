@@ -1,0 +1,380 @@
+import { createHash } from 'node:crypto';
+import { DataPacket_Kind } from 'livekit-server-sdk';
+import { PDFDocument } from 'pdf-lib';
+import type { Prisma } from '@prisma/client';
+import { prisma } from '@/lib/db';
+import { ClassroomError, classroomAccess, roomName, roomService } from '@/lib/live-classroom';
+import { consume } from '@/lib/rate-limit';
+import { MAX_DOCUMENT_BYTES, isPrivateFileId, readPrivateFile, storePrivateFile } from '@/lib/private-file-storage';
+import {
+  BoardInputError, PAGE_WIDTH, applyAll, applyOp, emptyState, mayModify, parseNewElement, parseOpRequest, parsePatch,
+  type BoardElement, type BoardOp, type BoardState, type OwnerRole,
+} from '@/lib/whiteboard-model';
+
+/**
+ * KQ Classroom Pro — whiteboard server. PostgreSQL is the source of truth:
+ *  - every edit gets the next sequence number inside a transaction that locks the board row;
+ *  - it is stored before the caller gets its acknowledgement and before anything is broadcast;
+ *  - a retried request (same actor + clientOpId) returns the original sequence number, never a copy;
+ *  - LiveKit only carries notifications; a client that misses one fetches the range it lacks.
+ * Laser-pointer movement is never sent here: it is ephemeral and travels peer-to-peer over LiveKit.
+ */
+
+export const BOARD_TOPIC = 'kq-board';
+export const SNAPSHOT_EVERY = 100;
+const MAX_OPS_PER_FETCH = 2000;
+const MAX_PAGES = 200;
+const MAX_ELEMENTS_PER_PAGE = 5000;
+const MAX_OP_BYTES = 48_000;
+const BROADCAST_LIMIT = 12_000; // larger operations are announced by number only and fetched
+const DRAW_RULE = { name: 'live-board-draw', burst: 120, perMinute: 900 } as const;
+const CONTROL_RULE = { name: 'live-board-control', burst: 30, perMinute: 120 } as const;
+const UPLOAD_RULE = { name: 'live-board-upload', burst: 3, perMinute: 6 } as const;
+
+type Actor = { id: string; role?: string | null };
+type Power = OwnerRole;
+type Tx = Prisma.TransactionClient;
+
+const BOARD_SELECT = { id: true, liveClassId: true, courseId: true, seq: true, theme: true, stage: true, activePageId: true, editLocked: true, allowExport: true } as const;
+type BoardRow = Prisma.LiveBoardGetPayload<{ select: typeof BOARD_SELECT }>;
+
+/** Who is asking: the host, an assistant, an admitted student — or nobody allowed to see this board. */
+async function boardAccess(actor: Actor, id: string) {
+  const { session, power } = await classroomAccess(actor, id);
+  if (power) return { session, power: power as Power };
+  const seat = await prisma.liveClassParticipant.findUnique({
+    where: { liveClassId_userId: { liveClassId: id, userId: actor.id } }, select: { status: true },
+  });
+  if (seat?.status !== 'admitted') throw new ClassroomError(403, 'لا تملك صلاحية الوصول إلى سبورة هذه الحصة');
+  // Seats are only created for enrolled students; re-check so an unenrolled account can never read content.
+  const enrolled = await prisma.enrollment.findUnique({ where: { userId_courseId: { userId: actor.id, courseId: session.course.id } }, select: { id: true } });
+  if (!enrolled) throw new ClassroomError(403, 'لا تملك صلاحية الوصول إلى سبورة هذه الحصة');
+  return { session, power: 'student' as Power };
+}
+
+/** Creates the board and its first page on first use (idempotent and safe under concurrency). */
+async function ensureBoard(session: { id: string; course: { id: string } }): Promise<BoardRow> {
+  const existing = await prisma.liveBoard.findUnique({ where: { liveClassId: session.id }, select: BOARD_SELECT });
+  if (existing?.activePageId) return existing;
+  return prisma.$transaction(async tx => {
+    await tx.liveBoard.upsert({ where: { liveClassId: session.id }, update: {}, create: { liveClassId: session.id, courseId: session.course.id } });
+    const [row] = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "LiveBoard" WHERE "liveClassId" = ${session.id} FOR UPDATE`;
+    const board = await tx.liveBoard.findUniqueOrThrow({ where: { id: row.id }, select: BOARD_SELECT });
+    if (board.activePageId) return board;
+    const page = await tx.liveBoardPage.create({ data: { boardId: board.id, position: 0, width: PAGE_WIDTH, height: 900 } });
+    return tx.liveBoard.update({ where: { id: board.id }, data: { activePageId: page.id }, select: BOARD_SELECT });
+  });
+}
+
+// ---------------------------------------------------------------- authoritative state + snapshots
+
+const cache = new Map<string, { seq: number; state: BoardState }>();
+
+const toOp = (row: { seq: number; pageId: string; actorId: string; clientOpId: string; type: string; elementId: string | null; data: Prisma.JsonValue }): BoardOp =>
+  ({ seq: row.seq, pageId: row.pageId, actorId: row.actorId, clientOpId: row.clientOpId, type: row.type as BoardOp['type'], elementId: row.elementId, data: row.data });
+
+const OP_FIELDS = { seq: true, pageId: true, actorId: true, clientOpId: true, type: true, elementId: true, data: true } as const;
+
+/** State at `seq`: the newest verified snapshot at or below it, plus the operations after it. */
+async function stateAt(db: Tx | typeof prisma, boardId: string, seq: number): Promise<BoardState> {
+  const hit = cache.get(boardId);
+  if (hit?.seq === seq) return hit.state;
+  let base = emptyState();
+  let from = 0;
+  const snapshots = await db.liveBoardSnapshot.findMany({ where: { boardId, upToSeq: { lte: seq } }, orderBy: { upToSeq: 'desc' }, take: 3 });
+  for (const snap of snapshots) {
+    // A damaged snapshot is skipped, never trusted: the operations it covers are still stored.
+    if (sha(snap.state) === snap.sha256) { base = snap.state as unknown as BoardState; from = snap.upToSeq; break; }
+  }
+  const ops = await db.liveBoardOp.findMany({ where: { boardId, seq: { gt: from, lte: seq } }, orderBy: { seq: 'asc' }, select: OP_FIELDS });
+  const state = applyAll(base, ops.map(toOp));
+  cache.set(boardId, { seq, state });
+  if (cache.size > 500) cache.delete(cache.keys().next().value as string);
+  return state;
+}
+
+/** Canonical JSON (sorted keys): PostgreSQL JSONB does not keep key order, so hashes use this form. */
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).sort().map(k => `${JSON.stringify(k)}:${canonicalJson((value as Record<string, unknown>)[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+const sha = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex');
+
+/**
+ * Writes a snapshot and reads it back to verify it. Operations are never deleted here: a snapshot only
+ * speeds up loading, so a failed or damaged one costs time, not content.
+ */
+export async function writeSnapshot(boardId: string, seq: number) {
+  const state = await stateAt(prisma, boardId, seq);
+  const digest = sha(state);
+  try {
+    await prisma.liveBoardSnapshot.create({ data: { boardId, upToSeq: seq, state: state as unknown as Prisma.InputJsonValue, sha256: digest } });
+  } catch (error) {
+    if ((error as { code?: string }).code === 'P2002') return true; // already written by a parallel request
+    throw error;
+  }
+  const check = await prisma.liveBoardSnapshot.findUnique({ where: { boardId_upToSeq: { boardId, upToSeq: seq } } });
+  return !!check && sha(check.state) === digest && check.sha256 === digest;
+}
+
+// ---------------------------------------------------------------- broadcast (best effort)
+
+async function broadcast(liveId: string, payload: { t: 'op' | 'meta'; seq?: number; op?: BoardOp }) {
+  const svc = roomService();
+  if (!svc) return false;
+  try {
+    let body = JSON.stringify(payload);
+    if (body.length > BROADCAST_LIMIT && payload.op) body = JSON.stringify({ t: 'op', seq: payload.seq, ref: true });
+    await svc.sendData(roomName(liveId), new TextEncoder().encode(body), DataPacket_Kind.RELIABLE, { topic: BOARD_TOPIC });
+    return true;
+  } catch { return false; } // clients also poll, so a lost notification only delays them
+}
+
+// ---------------------------------------------------------------- reading
+
+async function grantOf(boardId: string, userId: string) {
+  return prisma.liveBoardGrant.findUnique({ where: { boardId_userId: { boardId, userId } }, select: { allowed: true, setByRole: true } });
+}
+
+function canDraw(power: Power, board: BoardRow, status: string, grant: { allowed: boolean } | null) {
+  if (status === 'ended' || status === 'cancelled') return false;
+  if (power === 'host') return true;
+  if (status !== 'live' || board.editLocked) return false;
+  return power === 'assistant' || grant?.allowed === true;
+}
+
+async function meta(board: BoardRow, power: Power, status: string, actorId: string) {
+  const [pages, grant, grants] = await Promise.all([
+    prisma.liveBoardPage.findMany({ where: { boardId: board.id }, orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+      select: { id: true, position: true, kind: true, fileId: true, pdfPage: true, width: true, height: true } }),
+    power === 'student' ? grantOf(board.id, actorId) : null,
+    power === 'student' ? [] : prisma.liveBoardGrant.findMany({ where: { boardId: board.id }, select: { userId: true, allowed: true, setByRole: true } }),
+  ]);
+  return {
+    seq: board.seq, theme: board.theme, stage: board.stage, activePageId: board.activePageId, editLocked: board.editLocked,
+    allowExport: board.allowExport, pages, power, canDraw: canDraw(power, board, status, grant),
+    canExport: power !== 'student' || board.allowExport, grants,
+  };
+}
+
+/**
+ * GET: without `after` (late joiner, page refresh) the full state; with `after` (reconnect, missed
+ * notification) only the operations after it, in order. Too far behind falls back to the full state.
+ */
+export async function readBoard(actor: Actor, id: string, after?: number) {
+  const { session, power } = await boardAccess(actor, id);
+  const board = await ensureBoard(session);
+  const info = await meta(board, power, session.status, actor.id);
+  if (after !== undefined && Number.isInteger(after) && after >= 0 && after <= board.seq && board.seq - after <= MAX_OPS_PER_FETCH) {
+    const ops = await prisma.liveBoardOp.findMany({ where: { boardId: board.id, seq: { gt: after, lte: board.seq } }, orderBy: { seq: 'asc' }, select: OP_FIELDS });
+    return { ...info, ops: ops.map(toOp) };
+  }
+  return { ...info, state: await stateAt(prisma, board.id, board.seq) };
+}
+
+// ---------------------------------------------------------------- writing operations
+
+export async function submitOp(actor: Actor, id: string, body: unknown) {
+  if (!consume(DRAW_RULE, actor.id).allowed) throw new ClassroomError(429, 'عمليات كثيرة خلال وقت قصير');
+  if (JSON.stringify(body ?? null).length > MAX_OP_BYTES) throw new ClassroomError(413, 'العملية كبيرة جداً');
+  let request;
+  try { request = parseOpRequest(body); } catch (e) { throw new ClassroomError(400, (e as Error).message); }
+  const { session, power } = await boardAccess(actor, id);
+  const boardId = (await ensureBoard(session)).id;
+
+  const result = await prisma.$transaction(async tx => {
+    // Locks the board: operations of one board are numbered strictly one after another.
+    await tx.$queryRaw`SELECT id FROM "LiveBoard" WHERE id = ${boardId} FOR UPDATE`;
+    const board = await tx.liveBoard.findUniqueOrThrow({ where: { id: boardId }, select: BOARD_SELECT });
+    // Retry of an operation already stored: same answer, nothing new is written or broadcast.
+    const previous = await tx.liveBoardOp.findUnique({ where: { boardId_actorId_clientOpId: { boardId, actorId: actor.id, clientOpId: request.clientOpId } }, select: OP_FIELDS });
+    if (previous) return { op: toOp(previous), duplicate: true, board };
+    // Permission is checked on every operation, so a revoked grant stops the very next stroke.
+    const grant = power === 'student' ? await grantOf(boardId, actor.id) : null;
+    if (!canDraw(power, board, session.status, grant)) throw new ClassroomError(403, board.editLocked ? 'السبورة مقفلة من المدرّب' : 'لا تملك إذن الرسم على السبورة');
+    if ((request.type === 'clearPage' || request.type === 'clearUser') && power !== 'host') throw new ClassroomError(403, 'هذا الإجراء للمدرّب فقط');
+    const page = await tx.liveBoardPage.findFirst({ where: { id: request.pageId, boardId }, select: { id: true } });
+    if (!page) throw new ClassroomError(404, 'الصفحة غير موجودة');
+
+    const state = await stateAt(tx, boardId, board.seq);
+    const elements = state[request.pageId] ?? {};
+    const seq = board.seq + 1;
+    let data: unknown = null;
+    try {
+      if (request.type === 'add') {
+        if (Object.keys(elements).length >= MAX_ELEMENTS_PER_PAGE) throw new ClassroomError(409, 'امتلأت هذه الصفحة؛ أضف صفحة جديدة');
+        const element = parseNewElement(request.data);
+        if (elements[element.id] || Object.values(state).some(p => p[element.id])) throw new ClassroomError(409, 'العنصر موجود مسبقاً');
+        data = { ...element, owner: actor.id, ownerRole: power, z: seq } satisfies BoardElement;
+        request.elementId = element.id;
+      } else if (request.type === 'update' || request.type === 'delete') {
+        const target = elements[request.elementId!];
+        if (!target) throw new ClassroomError(404, 'العنصر غير موجود');
+        if (!mayModify(target, actor.id, power)) throw new ClassroomError(403, 'لا يمكنك تعديل رسومات غيرك');
+        if (request.type === 'update') data = parsePatch(request.data, target.kind);
+      } else if (request.type === 'clearUser') {
+        data = { userId: (request.data as { userId: string }).userId };
+      }
+    } catch (e) {
+      if (e instanceof BoardInputError) throw new ClassroomError(400, e.message);
+      throw e;
+    }
+    const stored = await tx.liveBoardOp.create({
+      data: { boardId, seq, pageId: request.pageId, actorId: actor.id, clientOpId: request.clientOpId, type: request.type,
+        elementId: request.elementId, data: data === null ? undefined : (data as Prisma.InputJsonValue) },
+      select: OP_FIELDS,
+    });
+    await tx.liveBoard.update({ where: { id: boardId }, data: { seq } });
+    if (request.type === 'clearPage' || request.type === 'clearUser') {
+      await tx.liveClassAuditLog.create({ data: { liveClassId: id, actorId: actor.id, action: `board.${request.type}`,
+        targetUserId: request.type === 'clearUser' ? (data as { userId: string }).userId : null, detail: { pageId: request.pageId, seq } } });
+    }
+    const op = toOp(stored);
+    return { op, duplicate: false, board, next: applyOp(state, op) };
+  }, { timeout: 15_000 });
+
+  if (!result.duplicate) {
+    cache.set(boardId, { seq: result.op.seq, state: result.next! });
+    await broadcast(id, { t: 'op', seq: result.op.seq, op: result.op });
+    if (result.op.seq % SNAPSHOT_EVERY === 0) void writeSnapshot(boardId, result.op.seq).catch(() => undefined);
+  }
+  return { seq: result.op.seq, duplicate: result.duplicate, op: result.op };
+}
+
+// ---------------------------------------------------------------- control: grants, lock, stage, pages
+
+const HOST_ONLY = new Set(['lock', 'unlock', 'stage', 'theme', 'page', 'addPage', 'allowExport']);
+
+export async function controlBoard(actor: Actor, id: string, body: unknown) {
+  if (!consume(CONTROL_RULE, actor.id).allowed) throw new ClassroomError(429, 'إجراءات كثيرة خلال وقت قصير');
+  const raw = body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : null;
+  const action = typeof raw?.action === 'string' ? raw.action : '';
+  const { session, power } = await boardAccess(actor, id);
+  if (power === 'student') throw new ClassroomError(403, 'لا تملك صلاحية إدارة السبورة');
+  if (!raw || !(HOST_ONLY.has(action) || action === 'grant' || action === 'revoke')) throw new ClassroomError(400, 'إجراء غير معروف');
+  if (HOST_ONLY.has(action) && power !== 'host') throw new ClassroomError(403, 'هذا الإجراء للمدرّب فقط');
+  const board = await ensureBoard(session);
+  const log = (detail: object, targetUserId: string | null = null) =>
+    prisma.liveClassAuditLog.create({ data: { liveClassId: id, actorId: actor.id, action: `board.${action}`, targetUserId, detail: detail as Prisma.InputJsonValue } });
+
+  switch (action) {
+    case 'grant':
+    case 'revoke': {
+      const userId = typeof raw.userId === 'string' ? raw.userId : '';
+      const seat = userId ? await prisma.liveClassParticipant.findUnique({ where: { liveClassId_userId: { liveClassId: id, userId } }, select: { status: true, role: true } }) : null;
+      if (!seat || seat.status !== 'admitted') throw new ClassroomError(404, 'الطالب ليس في الحصة');
+      if (seat.role === 'assistant') throw new ClassroomError(409, 'المساعد يرسم دون إذن منفصل');
+      const current = await grantOf(board.id, userId);
+      // An assistant never overrides the host: a decision the host made stays until the host changes it.
+      if (power === 'assistant' && current?.setByRole === 'host') throw new ClassroomError(403, 'قرار المدرّب لا يغيّره المساعد');
+      const allowed = action === 'grant';
+      await prisma.liveBoardGrant.upsert({
+        where: { boardId_userId: { boardId: board.id, userId } },
+        update: { allowed, setBy: actor.id, setByRole: power },
+        create: { boardId: board.id, userId, allowed, setBy: actor.id, setByRole: power },
+      });
+      await log({ allowed }, userId);
+      break;
+    }
+    case 'lock':
+    case 'unlock':
+      await prisma.liveBoard.update({ where: { id: board.id }, data: { editLocked: action === 'lock' } });
+      await log({});
+      break;
+    case 'allowExport':
+      if (typeof raw.value !== 'boolean') throw new ClassroomError(400, 'قيمة غير صالحة');
+      await prisma.liveBoard.update({ where: { id: board.id }, data: { allowExport: raw.value } });
+      await log({ value: raw.value });
+      break;
+    case 'stage':
+      if (raw.value !== 'video' && raw.value !== 'board') throw new ClassroomError(400, 'عرض غير صالح');
+      await prisma.liveBoard.update({ where: { id: board.id }, data: { stage: raw.value } });
+      break;
+    case 'theme':
+      if (raw.value !== 'light' && raw.value !== 'dark') throw new ClassroomError(400, 'مظهر غير صالح');
+      await prisma.liveBoard.update({ where: { id: board.id }, data: { theme: raw.value } });
+      break;
+    case 'page': {
+      const pageId = typeof raw.pageId === 'string' ? raw.pageId : '';
+      const page = await prisma.liveBoardPage.findFirst({ where: { id: pageId, boardId: board.id }, select: { id: true } });
+      if (!page) throw new ClassroomError(404, 'الصفحة غير موجودة');
+      await prisma.liveBoard.update({ where: { id: board.id }, data: { activePageId: page.id } });
+      break;
+    }
+    case 'addPage': {
+      const count = await prisma.liveBoardPage.count({ where: { boardId: board.id } });
+      if (count >= MAX_PAGES) throw new ClassroomError(409, 'وصلت السبورة إلى الحد الأقصى من الصفحات');
+      const page = await prisma.liveBoardPage.create({ data: { boardId: board.id, position: count, width: PAGE_WIDTH, height: 900 } });
+      await prisma.liveBoard.update({ where: { id: board.id }, data: { activePageId: page.id } });
+      break;
+    }
+  }
+  await broadcast(id, { t: 'meta' });
+  return readBoard(actor, id, board.seq);
+}
+
+// ---------------------------------------------------------------- PDF
+
+/** Uploads a PDF to private storage and appends one board page per PDF page (host only). */
+export async function uploadPdf(actor: Actor, id: string, file: { name: string; type: string; bytes: Buffer }) {
+  if (!consume(UPLOAD_RULE, actor.id).allowed) throw new ClassroomError(429, 'انتظر قليلاً قبل رفع ملف آخر');
+  const { session, power } = await boardAccess(actor, id);
+  if (power !== 'host') throw new ClassroomError(403, 'رفع الملفات للمدرّب فقط');
+  if (!file.bytes.length || file.bytes.length > MAX_DOCUMENT_BYTES) throw new ClassroomError(413, 'حجم الملف يجب ألا يتجاوز 20 ميغابايت');
+  // The content decides, not the name or the browser's type: the file must start with a PDF header.
+  if (file.bytes.subarray(0, 5).toString('latin1') !== '%PDF-') throw new ClassroomError(415, 'الملف ليس PDF صالحاً');
+  let sizes: { width: number; height: number }[];
+  try {
+    // A damaged file may load but fail when its page tree is read, so both steps are validated here.
+    const pdf = await PDFDocument.load(file.bytes, { updateMetadata: false });
+    sizes = pdf.getPages().map(p => p.getSize());
+    if (sizes.some(s => !(s.width > 0 && s.height > 0))) throw new Error('size');
+  } catch { throw new ClassroomError(415, 'تعذّرت قراءة ملف PDF (قد يكون تالفاً أو محمياً بكلمة مرور)'); }
+  if (!sizes.length) throw new ClassroomError(415, 'ملف PDF فارغ');
+  const board = await ensureBoard(session);
+  const existing = await prisma.liveBoardPage.count({ where: { boardId: board.id } });
+  if (existing + sizes.length > MAX_PAGES) throw new ClassroomError(409, `لا تتسع السبورة لـ ${sizes.length} صفحة إضافية (الحد ${MAX_PAGES})`);
+  const name = (file.name || 'document.pdf').replace(/[^\p{L}\p{N} ._()-]/gu, '_').slice(0, 120);
+  const stored = await storePrivateFile(file.bytes, { ownerId: actor.id, name, mimeType: 'application/pdf' });
+  const first = await prisma.$transaction(async tx => {
+    await tx.liveBoardFile.create({ data: { id: stored.fileKey, boardId: board.id, ownerId: actor.id, name, size: file.bytes.length, pages: sizes.length } });
+    let firstId = '';
+    for (const [index, size] of sizes.entries()) {
+      const height = Math.max(200, Math.min(6000, Math.round(PAGE_WIDTH * (size.height / Math.max(1, size.width)))));
+      const page = await tx.liveBoardPage.create({ data: { boardId: board.id, position: existing + index, kind: 'pdf', fileId: stored.fileKey, pdfPage: index + 1, width: PAGE_WIDTH, height } });
+      if (!index) firstId = page.id;
+    }
+    await tx.liveBoard.update({ where: { id: board.id }, data: { activePageId: firstId } });
+    await tx.liveClassAuditLog.create({ data: { liveClassId: id, actorId: actor.id, action: 'board.uploadPdf', detail: { fileId: stored.fileKey, pages: sizes.length, size: file.bytes.length } } });
+    return firstId;
+  });
+  await broadcast(id, { t: 'meta' });
+  return { fileId: stored.fileKey, pages: sizes.length, firstPageId: first };
+}
+
+/** The PDF bytes, only for someone allowed to see this board, and only for a file of this board. */
+export async function readBoardPdf(actor: Actor, id: string, fileId: string) {
+  if (!isPrivateFileId(fileId)) throw new ClassroomError(404, 'الملف غير موجود');
+  const { session } = await boardAccess(actor, id);
+  const board = await prisma.liveBoard.findUnique({ where: { liveClassId: session.id }, select: { id: true } });
+  const row = board ? await prisma.liveBoardFile.findFirst({ where: { id: fileId, boardId: board.id }, select: { id: true, name: true } }) : null;
+  if (!row) throw new ClassroomError(404, 'الملف غير موجود');
+  const file = await readPrivateFile(fileId);
+  if (!file || file.metadata.mimeType !== 'application/pdf') throw new ClassroomError(404, 'الملف غير موجود');
+  return { name: row.name, bytes: file.bytes };
+}
+
+// ---------------------------------------------------------------- export
+
+/** Everything needed to export the board (all pages, in order). Host and assistant; students only if allowed. */
+export async function exportBoard(actor: Actor, id: string) {
+  const { session, power } = await boardAccess(actor, id);
+  const board = await ensureBoard(session);
+  if (power === 'student' && !board.allowExport) throw new ClassroomError(403, 'لم يسمح المدرّب بتصدير السبورة');
+  const data = await readBoard(actor, id);
+  await prisma.liveClassAuditLog.create({ data: { liveClassId: id, actorId: actor.id, action: 'board.export', detail: { seq: board.seq } } });
+  return data;
+}

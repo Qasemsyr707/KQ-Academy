@@ -43,7 +43,7 @@ export function readAuthorization(headers: Pick<Headers, 'get'>): RequestAuthori
 }
 
 /** Resolve identity from a verified credential, then refresh privileges from DB. */
-export async function requireRequestUser(req: Request, roles?: readonly string[], permission?: Permission): Promise<RequestUser> {
+export async function requireRequestUser(req: Request, roles?: readonly string[], permission?: Permission, options?: { multipart?: boolean }): Promise<RequestUser> {
   const secret = process.env.NEXTAUTH_SECRET;
   if (!secret) throw new RequestUserError(503, 'خدمة تسجيل الدخول غير متاحة حالياً');
   let id: unknown;
@@ -58,8 +58,11 @@ export async function requireRequestUser(req: Request, roles?: readonly string[]
     if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
       const origin = req.headers.get('origin');
       const configuredUrl = process.env.NEXTAUTH_URL || process.env.NEXT_PUBLIC_APP_URL || req.url;
-      if ((origin && origin !== new URL(configuredUrl).origin)
-        || req.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+      const type = req.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+      // A cookie-authenticated write must be JSON (which a cross-site form cannot send). A route that
+      // accepts uploads opts in to multipart, which a form CAN send, so then a matching Origin is required.
+      const upload = options?.multipart === true && type === 'multipart/form-data';
+      if ((origin && origin !== new URL(configuredUrl).origin) || (upload ? !origin : type !== 'application/json')) {
         throw new RequestUserError(403, 'مصدر الطلب غير مصرح به');
       }
     }

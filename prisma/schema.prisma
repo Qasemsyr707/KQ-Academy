@@ -541,34 +541,35 @@ model ShortComment {
 }
 
 model LiveClass {
-  id           String   @id @default(cuid())
-  title        String
-  description  String?
-  thumbnail    String?
-  instructorId String
-  courseId     String
-  isImmediate  Boolean  @default(false)
-  scheduledAt  DateTime
-  status       String   @default("upcoming") // upcoming, live, ended, cancelled
-  streamUrl    String?
+  id                 String    @id @default(cuid())
+  title              String
+  description        String?
+  thumbnail          String?
+  instructorId       String
+  courseId           String
+  isImmediate        Boolean   @default(false)
+  scheduledAt        DateTime
+  status             String    @default("upcoming") // upcoming, live, ended, cancelled
+  streamUrl          String?
   // The course lesson that shows this session in the course player (scheduled from a chapter).
-  lessonId     String?   @unique
-  startedAt    DateTime?
-  endedAt      DateTime?
+  lessonId           String?   @unique
+  startedAt          DateTime?
+  endedAt            DateTime?
   // Classroom controls, enforced by the token route and the moderation API.
-  locked             Boolean @default(false)
-  waitingRoom        Boolean @default(false)
-  chatEnabled        Boolean @default(true)
-  reactionsEnabled   Boolean @default(true)
-  screenShareAllowed Boolean @default(true)
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  locked             Boolean   @default(false)
+  waitingRoom        Boolean   @default(false)
+  chatEnabled        Boolean   @default(true)
+  reactionsEnabled   Boolean   @default(true)
+  screenShareAllowed Boolean   @default(true)
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
 
-  instructor   User    @relation(fields: [instructorId], references: [id], onDelete: Cascade)
-  course       Course  @relation(fields: [courseId], references: [id], onDelete: Cascade)
-  lesson       Lesson? @relation(fields: [lessonId], references: [id], onDelete: SetNull)
+  instructor   User                   @relation(fields: [instructorId], references: [id], onDelete: Cascade)
+  course       Course                 @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  lesson       Lesson?                @relation(fields: [lessonId], references: [id], onDelete: SetNull)
   participants LiveClassParticipant[]
   auditLogs    LiveClassAuditLog[]
+  board        LiveBoard?
 
   @@index([instructorId, status])
   @@index([courseId, status])
@@ -580,7 +581,7 @@ model LiveClassParticipant {
   liveClassId   String
   userId        String
   status        String    @default("admitted") // pending, admitted, denied, removed
-  role          String    @default("student")  // student, assistant
+  role          String    @default("student") // student, assistant
   handRaisedAt  DateTime?
   removedReason String?
   firstJoinedAt DateTime?
@@ -800,4 +801,102 @@ model StoredFile {
   size      Int      @default(0)
   data      String   @db.Text // Base64 encoded file data
   createdAt DateTime @default(now())
+}
+
+// KQ Classroom Pro — whiteboard. PostgreSQL is the source of truth: every edit is an operation with a
+// server-assigned sequence number, stored before it is acknowledged or broadcast over LiveKit.
+model LiveBoard {
+  id           String   @id @default(cuid())
+  liveClassId  String   @unique
+  courseId     String
+  seq          Int      @default(0) // last assigned operation number
+  theme        String   @default("light") // light | dark
+  stage        String   @default("video") // video | board (what the class sees on the main stage)
+  activePageId String?
+  editLocked   Boolean  @default(false) // host-only edits while true
+  allowExport  Boolean  @default(false) // students may export
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  liveClass LiveClass           @relation(fields: [liveClassId], references: [id], onDelete: Cascade)
+  pages     LiveBoardPage[]
+  ops       LiveBoardOp[]
+  snapshots LiveBoardSnapshot[]
+  grants    LiveBoardGrant[]
+  files     LiveBoardFile[]
+}
+
+model LiveBoardPage {
+  id        String   @id @default(cuid())
+  boardId   String
+  position  Int
+  kind      String   @default("blank") // blank | pdf
+  fileId    String?
+  pdfPage   Int?
+  width     Int      @default(1600)
+  height    Int      @default(900)
+  createdAt DateTime @default(now())
+
+  board LiveBoard @relation(fields: [boardId], references: [id], onDelete: Cascade)
+
+  @@index([boardId, position])
+}
+
+model LiveBoardOp {
+  id         String   @id @default(cuid())
+  boardId    String
+  seq        Int
+  pageId     String
+  actorId    String
+  clientOpId String
+  type       String // add | update | delete | clearPage | clearUser
+  elementId  String?
+  data       Json?
+  createdAt  DateTime @default(now())
+
+  board LiveBoard @relation(fields: [boardId], references: [id], onDelete: Cascade)
+
+  @@unique([boardId, seq])
+  @@unique([boardId, actorId, clientOpId])
+}
+
+model LiveBoardSnapshot {
+  id        String   @id @default(cuid())
+  boardId   String
+  upToSeq   Int
+  state     Json
+  sha256    String
+  createdAt DateTime @default(now())
+
+  board LiveBoard @relation(fields: [boardId], references: [id], onDelete: Cascade)
+
+  @@unique([boardId, upToSeq])
+}
+
+model LiveBoardGrant {
+  id        String   @id @default(cuid())
+  boardId   String
+  userId    String
+  allowed   Boolean
+  setBy     String
+  setByRole String // host | assistant (an assistant cannot change a host decision)
+  updatedAt DateTime @updatedAt
+
+  board LiveBoard @relation(fields: [boardId], references: [id], onDelete: Cascade)
+
+  @@unique([boardId, userId])
+}
+
+model LiveBoardFile {
+  id        String   @id // private storage file id
+  boardId   String
+  ownerId   String
+  name      String
+  size      Int
+  pages     Int
+  createdAt DateTime @default(now())
+
+  board LiveBoard @relation(fields: [boardId], references: [id], onDelete: Cascade)
+
+  @@index([boardId])
 }

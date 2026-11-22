@@ -9,6 +9,8 @@ import { ChatBox, LiveNotice, useLiveChat } from '@/components/live/LiveRoomPart
 import { Reactions, ShareClassButton, WhenLiveConnected, useClassEvents } from '@/components/live/ClassroomInteractions';
 import { HostLivePolls } from '@/components/live/LivePolls';
 import LiveConnectionHelp from '@/components/live/LiveConnectionHelp';
+import { ClassroomMainStage, StageModeSwitch, useClassroomBoard, useStageMode } from '@/components/live/whiteboard/ClassroomBoard';
+import { BoardPermissions } from '@/components/live/whiteboard/Whiteboard';
 import {
   ClassSettingsPanel, ClassroomPreJoin, ClassroomStage, ClassroomStatus, ConnectingScreen, DeviceSettings, KQC_CSS, MediaToggles,
   ParticipantsPanel, ReconnectingBanner, SidePanel, ViewSwitcher, roomOptionsFor, useClassroomPanel, useClassroomSettings,
@@ -35,6 +37,8 @@ function StudioRoom({ liveId, phase, startError, initialSettings, onEnd }: {
   const { send, reaction } = useClassEvents(liveId);
   const panel = useClassroomPanel(liveId);
   const settings = useClassroomSettings(initialSettings);
+  const board = useClassroomBoard(liveId);
+  const [mode, setMode] = useStageMode(board.sync);
   useClassroomShortcuts({ p: () => setPanelOpen(v => !v) });
   const pending = panel.state?.participants.filter(p => p.status === 'pending').length ?? 0;
   const hands = panel.state?.participants.filter(p => p.status === 'admitted' && p.handRaisedAt).length ?? 0;
@@ -55,7 +59,8 @@ function StudioRoom({ liveId, phase, startError, initialSettings, onEnd }: {
           {reaction && settings?.reactionsEnabled !== false && <span className="kqc-chip gold" role="status">{reaction}</span>}
         </div>
         <div className="kqc-row">
-          <ViewSwitcher view={view} setView={setView} />
+          <StageModeSwitch mode={mode} setMode={setMode} />
+          {mode === 'video' && <ViewSwitcher view={view} setView={setView} />}
           <button type="button" onClick={() => void end()} disabled={ending} className="kqc-btn danger">
             {ending ? <Loader2 size={17} className="kq-spin" /> : <StopCircle size={17} />}<span className="kqc-label">إنهاء الحصة</span>
           </button>
@@ -65,11 +70,12 @@ function StudioRoom({ liveId, phase, startError, initialSettings, onEnd }: {
       <ReconnectingBanner />
       {deviceError && <p className="kqc-alert err" role="alert">{deviceError}</p>}
       <div className="kqc-body">
-        <main className="kqc-stage" aria-label="المسرح الرئيسي"><ClassroomStage view={view} /></main>
+        <main className="kqc-stage" aria-label="المسرح الرئيسي"><ClassroomMainStage liveId={liveId} board={board} mode={mode} video={<ClassroomStage view={view} />} /></main>
         <SidePanel open={panelOpen} tabs={[
           { id: 'people', label: `المشاركون${pending ? ` • ${pending} ينتظر` : ''}${hands ? ` • ✋${hands}` : ''}`, content: <ParticipantsPanel panel={panel} /> },
           { id: 'chat', label: 'الدردشة', content: <ChatBox chat={chat} /> },
           { id: 'polls', label: 'الاستطلاع', content: <HostLivePolls /> },
+          { id: 'board', label: 'السبورة', content: <BoardPermissions sync={board.sync} seats={panel.state?.participants ?? []} /> },
           { id: 'settings', label: 'الإعدادات', content: <><ClassSettingsPanel panel={panel} /><DeviceSettings /></> },
         ]} />
       </div>

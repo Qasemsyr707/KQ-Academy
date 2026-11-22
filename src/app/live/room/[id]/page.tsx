@@ -8,6 +8,8 @@ import { Loader2, PanelLeft, Radio } from 'lucide-react';
 import { ChatBox, LiveNotice, useLiveChat } from '@/components/live/LiveRoomParts';
 import { Reactions, ShareClassButton, WhenLiveConnected, useClassEvents } from '@/components/live/ClassroomInteractions';
 import { StudentLivePolls } from '@/components/live/LivePolls';
+import { ClassroomMainStage, StageModeSwitch, useClassroomBoard, useStageMode } from '@/components/live/whiteboard/ClassroomBoard';
+import { BoardPermissions } from '@/components/live/whiteboard/Whiteboard';
 import {
   ClassroomPreJoin, ClassroomStage, ClassroomStatus, ConnectingScreen, DeviceSettings, HandButton, KQC_CSS, LeaveButton, MediaToggles,
   ParticipantsPanel, ReconnectingBanner, SidePanel, ViewSwitcher, roomOptionsFor, useClassroomPanel, useClassroomSettings,
@@ -16,9 +18,9 @@ import {
 
 const WAIT_POLL_MS = 10_000;
 
-function AssistantTab({ liveId }: { liveId: string }) {
+function AssistantTab({ liveId, board }: { liveId: string; board: ReturnType<typeof useClassroomBoard> }) {
   const panel = useClassroomPanel(liveId);
-  return <ParticipantsPanel panel={panel} />;
+  return <><ParticipantsPanel panel={panel} /><h3 className="kqc-note" style={{ fontWeight: 700 }}>الرسم على السبورة</h3><BoardPermissions sync={board.sync} seats={panel.state?.participants ?? []} /></>;
 }
 
 function ViewerRoom({ liveId, initialSettings, assistant, onLeave }: { liveId: string; initialSettings: ClassroomSettings | null; assistant: boolean; onLeave: () => void }) {
@@ -29,6 +31,8 @@ function ViewerRoom({ liveId, initialSettings, assistant, onLeave }: { liveId: s
   const chat = useLiveChat(liveId);
   const { send, reaction } = useClassEvents(liveId);
   const settings = useClassroomSettings(initialSettings);
+  const board = useClassroomBoard(liveId);
+  const [mode, setMode] = useStageMode(board.sync);
   useClassroomShortcuts({ p: () => setPanelOpen(v => !v) });
   const chatOn = settings?.chatEnabled !== false || assistant;
   // Chat, reactions and polls are independent switches; polls are never affected by either.
@@ -36,7 +40,7 @@ function ViewerRoom({ liveId, initialSettings, assistant, onLeave }: { liveId: s
   const tabs = [
     { id: 'chat', label: 'الدردشة', content: <ChatBox chat={chat} disabled={!chatOn} /> },
     { id: 'polls', label: 'الاستطلاع', content: <StudentLivePolls /> },
-    ...(assistant ? [{ id: 'assist', label: 'إدارة (مساعد)', content: <AssistantTab liveId={liveId} /> }] : []),
+    ...(assistant ? [{ id: 'assist', label: 'إدارة (مساعد)', content: <AssistantTab liveId={liveId} board={board} /> }] : []),
     { id: 'devices', label: 'الأجهزة', content: <DeviceSettings /> },
   ];
   return (
@@ -50,14 +54,15 @@ function ViewerRoom({ liveId, initialSettings, assistant, onLeave }: { liveId: s
           {reaction && reactionsOn && <span className="kqc-chip gold" role="status">{reaction}</span>}
         </div>
         <div className="kqc-row">
-          <ViewSwitcher view={view} setView={setView} />
+          <StageModeSwitch mode={mode} setMode={setMode} />
+          {mode === 'video' && <ViewSwitcher view={view} setView={setView} />}
           <LeaveButton onLeave={() => { void room.disconnect(); onLeave(); }} />
         </div>
       </header>
       <ReconnectingBanner />
       {deviceError && <p className="kqc-alert err" role="alert">{deviceError}</p>}
       <div className="kqc-body">
-        <main className="kqc-stage" aria-label="المسرح الرئيسي"><ClassroomStage view={view} /></main>
+        <main className="kqc-stage" aria-label="المسرح الرئيسي"><ClassroomMainStage liveId={liveId} board={board} mode={mode} video={<ClassroomStage view={view} />} /></main>
         <SidePanel open={panelOpen} tabs={tabs} />
       </div>
       <RoomAudioRenderer />
