@@ -39,7 +39,7 @@ const BOARD_SELECT = { id: true, liveClassId: true, courseId: true, seq: true, t
 type BoardRow = Prisma.LiveBoardGetPayload<{ select: typeof BOARD_SELECT }>;
 
 /** Who is asking: the host, an assistant, an admitted student — or nobody allowed to see this board. */
-async function boardAccess(actor: Actor, id: string) {
+export async function boardAccess(actor: Actor, id: string) {
   const { session, power } = await classroomAccess(actor, id);
   if (power) return { session, power: power as Power };
   const seat = await prisma.liveClassParticipant.findUnique({

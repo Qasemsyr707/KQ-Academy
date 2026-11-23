@@ -7,7 +7,7 @@ import { DisconnectReason } from 'livekit-client';
 import { Loader2, PanelLeft, Radio, StopCircle } from 'lucide-react';
 import { ChatBox, LiveNotice, useLiveChat } from '@/components/live/LiveRoomParts';
 import { Reactions, ShareClassButton, WhenLiveConnected, useClassEvents } from '@/components/live/ClassroomInteractions';
-import { HostLivePolls } from '@/components/live/LivePolls';
+import { HostActivityPanel, QaPanel, useActivity } from '@/components/live/activity/ClassroomActivity';
 import LiveConnectionHelp from '@/components/live/LiveConnectionHelp';
 import { ClassroomMainStage, StageModeSwitch, useClassroomBoard, useStageMode } from '@/components/live/whiteboard/ClassroomBoard';
 import { BoardPermissions } from '@/components/live/whiteboard/Whiteboard';
@@ -38,9 +38,11 @@ function StudioRoom({ liveId, phase, startError, initialSettings, onEnd }: {
   const panel = useClassroomPanel(liveId);
   const settings = useClassroomSettings(initialSettings);
   const board = useClassroomBoard(liveId);
+  const activity = useActivity(liveId);
   const [mode, setMode] = useStageMode(board.sync);
   useClassroomShortcuts({ p: () => setPanelOpen(v => !v) });
   const pending = panel.state?.participants.filter(p => p.status === 'pending').length ?? 0;
+  const openQuestions = activity.data?.questions.filter(q => !q.hidden && !q.answered).length ?? 0;
   const hands = panel.state?.participants.filter(p => p.status === 'admitted' && p.handRaisedAt).length ?? 0;
   const end = async () => {
     if (!confirm('إنهاء الحصة للجميع؟ سيُغلق البث وتخرج جميع الحسابات من الغرفة.')) return;
@@ -74,7 +76,8 @@ function StudioRoom({ liveId, phase, startError, initialSettings, onEnd }: {
         <SidePanel open={panelOpen} tabs={[
           { id: 'people', label: `المشاركون${pending ? ` • ${pending} ينتظر` : ''}${hands ? ` • ✋${hands}` : ''}`, content: <ParticipantsPanel panel={panel} /> },
           { id: 'chat', label: 'الدردشة', content: <ChatBox chat={chat} /> },
-          { id: 'polls', label: 'الاستطلاع', content: <HostLivePolls /> },
+          { id: 'activity', label: 'التفاعل', content: <HostActivityPanel api={activity} /> },
+          { id: 'qa', label: `الأسئلة${openQuestions ? ` • ${openQuestions}` : ''}`, content: <QaPanel api={activity} /> },
           { id: 'board', label: 'السبورة', content: <BoardPermissions sync={board.sync} seats={panel.state?.participants ?? []} /> },
           { id: 'settings', label: 'الإعدادات', content: <><ClassSettingsPanel panel={panel} /><DeviceSettings /></> },
         ]} />

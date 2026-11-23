@@ -7,7 +7,7 @@ import { DisconnectReason } from 'livekit-client';
 import { Loader2, PanelLeft, Radio } from 'lucide-react';
 import { ChatBox, LiveNotice, useLiveChat } from '@/components/live/LiveRoomParts';
 import { Reactions, ShareClassButton, WhenLiveConnected, useClassEvents } from '@/components/live/ClassroomInteractions';
-import { StudentLivePolls } from '@/components/live/LivePolls';
+import { HostActivityPanel, QaPanel, StudentActivityOverlay, StudentActivityTab, useActivity } from '@/components/live/activity/ClassroomActivity';
 import { ClassroomMainStage, StageModeSwitch, useClassroomBoard, useStageMode } from '@/components/live/whiteboard/ClassroomBoard';
 import { BoardPermissions } from '@/components/live/whiteboard/Whiteboard';
 import {
@@ -32,6 +32,7 @@ function ViewerRoom({ liveId, initialSettings, assistant, onLeave }: { liveId: s
   const { send, reaction } = useClassEvents(liveId);
   const settings = useClassroomSettings(initialSettings);
   const board = useClassroomBoard(liveId);
+  const activity = useActivity(liveId);
   const [mode, setMode] = useStageMode(board.sync);
   useClassroomShortcuts({ p: () => setPanelOpen(v => !v) });
   const chatOn = settings?.chatEnabled !== false || assistant;
@@ -39,7 +40,9 @@ function ViewerRoom({ liveId, initialSettings, assistant, onLeave }: { liveId: s
   const reactionsOn = settings?.reactionsEnabled !== false;
   const tabs = [
     { id: 'chat', label: 'الدردشة', content: <ChatBox chat={chat} disabled={!chatOn} /> },
-    { id: 'polls', label: 'الاستطلاع', content: <StudentLivePolls /> },
+    // Polls, quizzes and Q&A are independent of the chat and reaction switches.
+    { id: 'activity', label: 'التفاعل', content: assistant ? <HostActivityPanel api={activity} /> : <StudentActivityTab api={activity} /> },
+    { id: 'qa', label: 'الأسئلة', content: <QaPanel api={activity} /> },
     ...(assistant ? [{ id: 'assist', label: 'إدارة (مساعد)', content: <AssistantTab liveId={liveId} board={board} /> }] : []),
     { id: 'devices', label: 'الأجهزة', content: <DeviceSettings /> },
   ];
@@ -62,7 +65,10 @@ function ViewerRoom({ liveId, initialSettings, assistant, onLeave }: { liveId: s
       <ReconnectingBanner />
       {deviceError && <p className="kqc-alert err" role="alert">{deviceError}</p>}
       <div className="kqc-body">
-        <main className="kqc-stage" aria-label="المسرح الرئيسي"><ClassroomMainStage liveId={liveId} board={board} mode={mode} video={<ClassroomStage view={view} />} /></main>
+        <main className="kqc-stage" aria-label="المسرح الرئيسي" style={{ position: 'relative' }}>
+          <ClassroomMainStage liveId={liveId} board={board} mode={mode} video={<ClassroomStage view={view} />} />
+          {!assistant && <StudentActivityOverlay api={activity} />}
+        </main>
         <SidePanel open={panelOpen} tabs={tabs} />
       </div>
       <RoomAudioRenderer />

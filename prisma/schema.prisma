@@ -570,6 +570,9 @@ model LiveClass {
   participants LiveClassParticipant[]
   auditLogs    LiveClassAuditLog[]
   board        LiveBoard?
+  polls        LivePoll[]
+  liveQuizzes  LiveQuiz[]
+  questions    LiveQuestion[]
 
   @@index([instructorId, status])
   @@index([courseId, status])
@@ -899,4 +902,128 @@ model LiveBoardFile {
   board LiveBoard @relation(fields: [boardId], references: [id], onDelete: Cascade)
 
   @@index([boardId])
+}
+
+// KQ Classroom Pro — interactive learning. Separate from course quizzes (Quiz/QuizAttempt), which drive
+// progress and certificates and are never written here. PostgreSQL is the source of truth; LiveKit only
+// tells clients to refetch. Timers are server time only.
+model LivePoll {
+  id          String    @id @default(cuid())
+  liveClassId String
+  createdBy   String
+  question    String
+  kind        String // single | multiple | truefalse
+  options     Json // string[]
+  status      String    @default("open") // open | closed
+  allowChange Boolean   @default(false)
+  showResults String    @default("after") // live | after | never (for students; the host always sees totals)
+  closesAt    DateTime?
+  closedAt    DateTime?
+  createdAt   DateTime  @default(now())
+
+  liveClass LiveClass      @relation(fields: [liveClassId], references: [id], onDelete: Cascade)
+  votes     LivePollVote[]
+
+  @@index([liveClassId, createdAt])
+}
+
+model LivePollVote {
+  id           String   @id @default(cuid())
+  pollId       String
+  userId       String
+  choices      Json // number[]
+  clientVoteId String
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  poll LivePoll @relation(fields: [pollId], references: [id], onDelete: Cascade)
+
+  @@unique([pollId, userId])
+}
+
+model LiveQuiz {
+  id           String    @id @default(cuid())
+  liveClassId  String
+  createdBy    String
+  title        String
+  status       String    @default("draft") // draft | open | closed
+  durationSec  Int
+  showResults  String    @default("score") // none | score | full (full = correct answers, after closing)
+  maxAttempts  Int       @default(1)
+  sourceQuizId String? // imported (copied) from a course quiz; the course quiz is never modified
+  openedAt     DateTime?
+  endsAt       DateTime?
+  closedAt     DateTime?
+  createdAt    DateTime  @default(now())
+
+  liveClass LiveClass          @relation(fields: [liveClassId], references: [id], onDelete: Cascade)
+  questions LiveQuizQuestion[]
+  attempts  LiveQuizAttempt[]
+
+  @@index([liveClassId, createdAt])
+}
+
+model LiveQuizQuestion {
+  id       String @id @default(cuid())
+  quizId   String
+  position Int
+  text     String
+  kind     String // single | truefalse
+  options  Json // string[]
+  correct  Int
+  points   Float  @default(1)
+
+  quiz LiveQuiz @relation(fields: [quizId], references: [id], onDelete: Cascade)
+
+  @@index([quizId, position])
+}
+
+model LiveQuizAttempt {
+  id            String    @id @default(cuid())
+  quizId        String
+  userId        String
+  attemptNo     Int
+  startedAt     DateTime  @default(now())
+  deadline      DateTime
+  answers       Json      @default("{}") // { questionId: optionIndex }
+  submittedAt   DateTime?
+  autoSubmitted Boolean   @default(false)
+  score         Float?
+  total         Float?
+
+  quiz LiveQuiz @relation(fields: [quizId], references: [id], onDelete: Cascade)
+
+  @@unique([quizId, userId, attemptNo])
+  @@index([quizId, userId])
+}
+
+model LiveQuestion {
+  id           String   @id @default(cuid())
+  liveClassId  String
+  userId       String
+  clientId     String
+  text         String
+  pinned       Boolean  @default(false)
+  answered     Boolean  @default(false)
+  hidden       Boolean  @default(false)
+  hiddenReason String? // duplicate | inappropriate
+  hiddenByRole String? // host | assistant (an assistant cannot unhide a host decision)
+  createdAt    DateTime @default(now())
+
+  liveClass LiveClass          @relation(fields: [liveClassId], references: [id], onDelete: Cascade)
+  votes     LiveQuestionVote[]
+
+  @@unique([liveClassId, userId, clientId])
+  @@index([liveClassId, createdAt])
+}
+
+model LiveQuestionVote {
+  id         String   @id @default(cuid())
+  questionId String
+  userId     String
+  createdAt  DateTime @default(now())
+
+  question LiveQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
+
+  @@unique([questionId, userId])
 }
