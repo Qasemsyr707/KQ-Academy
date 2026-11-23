@@ -2,6 +2,7 @@ import { prisma } from '@/lib/db';
 import { BunnyServerError, bunnyApiBase, bunnyLibrary, getBunnyVideo } from '@/lib/bunny-upload-server';
 import { RecordingStorageError, deleteRecordingSource, headRecording, openRecording } from '@/lib/recording-storage';
 import { reconcileStale } from '@/lib/live-recording';
+import { settleBreakouts } from '@/lib/live-breakout';
 
 /**
  * Recording processing job: private storage → Bunny Stream. Runs from the authenticated worker endpoint
@@ -163,5 +164,7 @@ export async function runRecordingJobs(limit = 3) {
   const results: Record<string, string> = {};
   for (const id of await lease(limit)) results[id] = await processRecording(id);
   const cleaned = await cleanupSources().catch(() => 0);
-  return { reconciled, processed: results, cleaned };
+  // Breakout timers also close on schedule when nobody is polling (server clock).
+  const breakouts = await settleBreakouts().catch(() => 0);
+  return { reconciled, processed: results, cleaned, breakouts };
 }

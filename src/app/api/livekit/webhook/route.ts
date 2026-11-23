@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { WebhookReceiver } from 'livekit-server-sdk';
 import { enforceJoin } from '@/lib/live-classroom';
 import { applyEgressInfo } from '@/lib/live-recording';
+import { enforceBreakoutJoin } from '@/lib/live-breakout';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -26,7 +27,11 @@ export async function POST(req: Request) {
   try { event = await new WebhookReceiver(key, secret).receive(body, req.headers.get('authorization') ?? undefined); }
   catch { return NextResponse.json({ error: 'invalid signature' }, { status: 401, headers }); }
   try {
-    if (event.event === 'participant_joined') await enforceJoin(event.room?.name, event.participant?.identity);
+    if (event.event === 'participant_joined') {
+      // "live_" rooms are classes, "bo_" rooms are breakout groups; each has its own admission rule.
+      if (event.room?.name?.startsWith('bo_')) await enforceBreakoutJoin(event.room.name, event.participant?.identity);
+      else await enforceJoin(event.room?.name, event.participant?.identity);
+    }
     if ((event.event === 'egress_started' || event.event === 'egress_updated' || event.event === 'egress_ended') && event.egressInfo) {
       await applyEgressInfo(event.egressInfo, 'webhook', event.id ? `lk:${event.id}` : undefined);
     }

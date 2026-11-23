@@ -11,7 +11,7 @@ const POLL_MS = 5000;
 export type BoardPage = { id: string; position: number; kind: 'blank' | 'pdf'; fileId: string | null; pdfPage: number | null; width: number; height: number };
 export type BoardMeta = {
   seq: number; theme: 'light' | 'dark'; stage: 'video' | 'board'; activePageId: string | null; editLocked: boolean; allowExport: boolean;
-  pages: BoardPage[]; power: OwnerRole; canDraw: boolean; canExport: boolean; grants: { userId: string; allowed: boolean; setByRole: string }[];
+  pages: BoardPage[]; power: OwnerRole; canDraw: boolean; canExport: boolean; grants: { userId: string; allowed: boolean; setByRole: string }[]; scope?: 'main' | 'group';
 };
 type Response = BoardMeta & { ops?: BoardOp[]; state?: BoardState };
 export type OpInput = { pageId: string; type: OpType; elementId?: string; data?: unknown };
@@ -26,7 +26,7 @@ export const elementId = () => `e${newId().slice(0, 24)}`;
  * server stores them, so a retry can never create a duplicate. LiveKit notifications are only a fast
  * path: a 5 s poll, the reconnect event and any detected gap all fetch exactly the missing range.
  */
-export function useBoardSync(liveId: string, me: string) {
+export function useBoardSync(liveId: string, me: string, basePath?: string) {
   const room = useMaybeRoomContext();
   const replica = useRef(new BoardReplica());
   const [confirmed, setConfirmed] = useState<{ seq: number; state: BoardState }>({ seq: 0, state: {} });
@@ -37,7 +37,8 @@ export function useBoardSync(liveId: string, me: string) {
   const [online, setOnline] = useState(true);
   const loading = useRef<Promise<void> | null>(null);
   const loaded = useRef(false);
-  const base = `/api/live/${encodeURIComponent(liveId)}/board`;
+  // A breakout group's board uses its own route; same engine, separate data and permissions.
+  const base = basePath ?? `/api/live/${encodeURIComponent(liveId)}/board`;
 
   const absorb = useCallback((d: Response) => {
     const { ops, state, ...info } = d;

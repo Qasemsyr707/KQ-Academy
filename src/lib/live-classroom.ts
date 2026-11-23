@@ -358,6 +358,8 @@ export async function moderate(actor: Actor, id: string, raw: unknown): Promise<
       if (svc) { try { await kick(svc, roomName(id), userId); disconnected = true; } catch { disconnected = false; } }
       const detail = { ...(reason ? { reason } : {}), ...(disconnected ? {} : { disconnected: false }) };
       await audit(id, actor.id, 'remove', userId, Object.keys(detail).length ? detail : undefined);
+      // Also out of any breakout group (loaded lazily: breakout rooms depend on this module).
+      await import('@/lib/live-breakout').then(m => m.evictFromBreakouts(id, userId)).catch(() => undefined);
       return disconnected ? 'تمت إزالة الطالب من الحصة'
         : 'تم منع الطالب من الحصة، وتعذّر فصله فوراً؛ سيُفصل تلقائياً خلال ثوانٍ';
     }

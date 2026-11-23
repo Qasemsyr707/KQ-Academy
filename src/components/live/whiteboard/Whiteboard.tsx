@@ -403,12 +403,12 @@ export function Whiteboard({ liveId, sync, me, pip }: { liveId: string; sync: Bo
           <button type="button" className="kqb-tool" onClick={() => zoomAt(1.25)} aria-label="تكبير"><ZoomIn size={17} /></button>
         </div>
         <div className="kqb-group" aria-label="الصفحات">
-          {host && <button type="button" className="kqb-tool" onClick={() => go(-1)} disabled={index <= 0} aria-label="الصفحة السابقة"><ChevronRight size={17} /></button>}
+          {(host || (meta.scope === 'group' && canDraw)) && <button type="button" className="kqb-tool" onClick={() => go(-1)} disabled={index <= 0} aria-label="الصفحة السابقة"><ChevronRight size={17} /></button>}
           <span className="kqb-chip" aria-live="polite">صفحة {index + 1} / {meta.pages.length}</span>
-          {host && <button type="button" className="kqb-tool" onClick={() => go(1)} disabled={index >= meta.pages.length - 1} aria-label="الصفحة التالية"><ChevronLeft size={17} /></button>}
-          {host && <button type="button" className="kqb-tool" onClick={() => void control({ action: 'addPage' })} aria-label="صفحة جديدة" title="صفحة جديدة"><Plus size={17} /></button>}
+          {(host || (meta.scope === 'group' && canDraw)) && <button type="button" className="kqb-tool" onClick={() => go(1)} disabled={index >= meta.pages.length - 1} aria-label="الصفحة التالية"><ChevronLeft size={17} /></button>}
+          {(host || (meta.scope === 'group' && canDraw)) && <button type="button" className="kqb-tool" onClick={() => void control({ action: 'addPage' })} aria-label="صفحة جديدة" title="صفحة جديدة"><Plus size={17} /></button>}
         </div>
-        {host && <div className="kqb-group">
+        {host && meta.scope !== 'group' && <div className="kqb-group">
           <button type="button" className="kqb-tool" onClick={() => void control({ action: 'theme', value: meta.theme === 'dark' ? 'light' : 'dark' })} aria-label="تبديل لون السبورة" title="سبورة بيضاء / داكنة">{meta.theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}</button>
           <button type="button" className="kqb-tool" aria-pressed={meta.editLocked} onClick={() => void control({ action: meta.editLocked ? 'unlock' : 'lock' })} aria-label={meta.editLocked ? 'السماح بالتعديل' : 'منع التعديل'} title={meta.editLocked ? 'السبورة مقفلة' : 'قفل التعديل'}>{meta.editLocked ? <Lock size={17} /> : <LockOpen size={17} />}</button>
           <button type="button" className="kqb-tool" onClick={() => fileInput.current?.click()} disabled={busy === 'upload'} aria-label="رفع PDF" title="رفع PDF">{busy === 'upload' ? <Loader2 size={17} className="kq-spin" /> : <FileUp size={17} />}</button>

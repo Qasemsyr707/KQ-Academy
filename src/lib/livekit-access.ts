@@ -6,6 +6,7 @@ import { isPublicLesson } from '@/lib/lesson-playback';
 import { isExpired } from '@/lib/live-session-rules';
 import { requireRequestUser, RequestUserError, type RequestUser } from '@/lib/request-user';
 import { admitForToken, ClassroomError, settingsOf, type ClassroomSettings } from '@/lib/live-classroom';
+import { breakoutTokenAccess } from '@/lib/live-breakout';
 
 const privateHeaders = { 'Cache-Control': 'private, no-store', Vary: 'Cookie, Authorization' };
 const courseSelect = { id: true, instructorId: true, status: true, price: true, priceSYP: true } as const;
@@ -134,5 +135,36 @@ export async function serveLiveKitToken(req: Request, reference: RoomReference) 
     return NextResponse.json({ error: known ? error.message : 'تعذّر الانضمام للجلسة، يرجى المحاولة مجدداً' }, {
       status: known ? error.status : 503, headers: privateHeaders,
     });
+  }
+}
+
+/**
+ * Token for a breakout room. The room is decided by the server (the student's current assignment); a staff
+ * member may name an open room to visit. The token is valid for that one "bo_" room only, for 5 minutes, so a
+ * main-class token can never open a group and a group token can never open another group.
+ */
+export async function serveBreakoutToken(req: Request, liveId: string, visitRoomId: string | null) {
+  try {
+    const user = await requireRequestUser(req);
+    if (!validRoomReference(liveId)) throw new LiveKitAccessError(400, 'يرجى تحديد جلسة صالحة');
+    let access;
+    try { access = await breakoutTokenAccess(user, liveId, visitRoomId); }
+    catch (error) { if (error instanceof ClassroomError) throw new LiveKitAccessError(error.status, error.message); throw error; }
+    if (!access) return NextResponse.json({ mode: 'main', error: 'لست في مجموعة الآن' }, { status: 409, headers: privateHeaders });
+    const apiKey = process.env.LIVEKIT_API_KEY;
+    const apiSecret = process.env.LIVEKIT_API_SECRET;
+    const serverUrl = process.env.NEXT_PUBLIC_LIVEKIT_URL?.trim() ? browserLiveKitUrl(process.env.NEXT_PUBLIC_LIVEKIT_URL.trim()) : null;
+    if (!apiKey?.trim() || !apiSecret?.trim() || !serverUrl) throw new LiveKitAccessError(503, 'خدمة البث غير مهيأة على الخادم حالياً؛ تواصل مع إدارة المنصة');
+    const token = new AccessToken(apiKey, apiSecret, { identity: user.id, name: user.name || 'مستخدم', ttl: '5m',
+      metadata: access.host ? 'kq-role:host' : access.staff ? 'kq-role:assistant' : 'kq-role:student' });
+    // Group members talk to each other: microphone and camera; screen sharing only if the host allows it.
+    const sources = [TrackSource.MICROPHONE, TrackSource.CAMERA, ...(access.screen ? [TrackSource.SCREEN_SHARE, TrackSource.SCREEN_SHARE_AUDIO] : [])];
+    token.addGrant({ roomJoin: true, room: access.room, canPublish: true, canPublishSources: sources, canSubscribe: true, canPublishData: true, canUpdateOwnMetadata: false });
+    return NextResponse.json({ token: await token.toJwt(), roomName: access.room, roomId: access.roomId, name: access.name, serverUrl, staff: access.staff },
+      { headers: privateHeaders });
+  } catch (error) {
+    const known = error instanceof RequestUserError || error instanceof LiveKitAccessError;
+    if (!known) console.error('Breakout authorization failed');
+    return NextResponse.json({ error: known ? error.message : 'تعذّر الانضمام للمجموعة' }, { status: known ? error.status : 503, headers: privateHeaders });
   }
 }

@@ -569,7 +569,8 @@ model LiveClass {
   lesson       Lesson?                @relation(fields: [lessonId], references: [id], onDelete: SetNull)
   participants LiveClassParticipant[]
   auditLogs    LiveClassAuditLog[]
-  board        LiveBoard?
+  boards       LiveBoard[]
+  breakouts    BreakoutSession[]
   polls        LivePoll[]
   liveQuizzes  LiveQuiz[]
   questions    LiveQuestion[]
@@ -810,17 +811,20 @@ model StoredFile {
 // KQ Classroom Pro — whiteboard. PostgreSQL is the source of truth: every edit is an operation with a
 // server-assigned sequence number, stored before it is acknowledged or broadcast over LiveKit.
 model LiveBoard {
-  id           String   @id @default(cuid())
-  liveClassId  String   @unique
-  courseId     String
-  seq          Int      @default(0) // last assigned operation number
-  theme        String   @default("light") // light | dark
-  stage        String   @default("video") // video | board (what the class sees on the main stage)
-  activePageId String?
-  editLocked   Boolean  @default(false) // host-only edits while true
-  allowExport  Boolean  @default(false) // students may export
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  id             String   @id @default(cuid())
+  liveClassId    String
+  // Board scope: the class id for the main board, "bo:<breakoutRoomId>" for a group board.
+  scopeKey       String   @unique
+  breakoutRoomId String?
+  courseId       String
+  seq            Int      @default(0) // last assigned operation number
+  theme          String   @default("light") // light | dark
+  stage          String   @default("video") // video | board (what the class sees on the main stage)
+  activePageId   String?
+  editLocked     Boolean  @default(false) // host-only edits while true
+  allowExport    Boolean  @default(false) // students may export
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
 
   liveClass LiveClass           @relation(fields: [liveClassId], references: [id], onDelete: Cascade)
   pages     LiveBoardPage[]
@@ -828,6 +832,8 @@ model LiveBoard {
   snapshots LiveBoardSnapshot[]
   grants    LiveBoardGrant[]
   files     LiveBoardFile[]
+
+  @@index([liveClassId])
 }
 
 model LiveBoardPage {
@@ -1110,4 +1116,122 @@ model LiveRecordingProgress {
   recording LiveRecording @relation(fields: [recordingId], references: [id], onDelete: Cascade)
 
   @@unique([recordingId, userId])
+}
+
+// KQ Classroom Pro — breakout rooms. PostgreSQL decides who is in which group; LiveKit rooms named
+// "bo_<roomId>" (never "live_", so no existing path mistakes them for a class) only carry media.
+model BreakoutSession {
+  id                 String    @id @default(cuid())
+  liveClassId        String
+  createdBy          String
+  status             String    @default("DRAFT") // DRAFT OPENING ACTIVE CLOSING CLOSED
+  durationSec        Int
+  startedAt          DateTime?
+  endsAt             DateTime?
+  closingAt          DateTime? // end of the short return grace period
+  closedAt           DateTime?
+  closeReason        String?
+  allowReturn        Boolean   @default(true)
+  allowDraw          Boolean   @default(true)
+  allowScreenShare   Boolean   @default(false)
+  autoAssignLate     Boolean   @default(true)
+  assistantCanManage Boolean   @default(false)
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  liveClass   LiveClass             @relation(fields: [liveClassId], references: [id], onDelete: Cascade)
+  rooms       BreakoutRoom[]
+  assignments BreakoutAssignment[]
+  events      BreakoutEvent[]
+  messages    BreakoutMessage[]
+  help        BreakoutHelpRequest[]
+
+  @@index([liveClassId, status])
+}
+
+model BreakoutRoom {
+  id          String    @id @default(cuid())
+  sessionId   String
+  liveClassId String
+  name        String
+  position    Int
+  capacity    Int?
+  status      String    @default("DRAFT") // DRAFT OPEN FAILED CLOSED
+  livekitRoom String    @unique
+  failReason  String?
+  openedAt    DateTime?
+  closedAt    DateTime?
+  createdAt   DateTime  @default(now())
+
+  session     BreakoutSession      @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  assignments BreakoutAssignment[]
+
+  @@index([sessionId, position])
+}
+
+model BreakoutAssignment {
+  id           String    @id @default(cuid())
+  sessionId    String
+  userId       String
+  roomId       String
+  assignedBy   String
+  handRaisedAt DateTime?
+  returnedAt   DateTime? // the student went back to the main class (when allowed)
+  lastSeenAt   DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  session BreakoutSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  room    BreakoutRoom    @relation(fields: [roomId], references: [id], onDelete: Cascade)
+
+  // One group per student per activity: two conflicting assignments cannot exist.
+  @@unique([sessionId, userId])
+  @@index([roomId])
+}
+
+model BreakoutEvent {
+  id         String   @id @default(cuid())
+  sessionId  String
+  type       String
+  actorId    String
+  userId     String?
+  fromRoomId String?
+  toRoomId   String?
+  detail     Json?
+  createdAt  DateTime @default(now())
+
+  session BreakoutSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, createdAt])
+}
+
+model BreakoutMessage {
+  id        String   @id @default(cuid())
+  sessionId String
+  roomId    String? // null: an announcement to every group
+  userId    String
+  kind      String // chat | announcement
+  text      String
+  clientId  String
+  createdAt DateTime @default(now())
+
+  session BreakoutSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, userId, clientId])
+  @@index([sessionId, roomId, createdAt])
+}
+
+model BreakoutHelpRequest {
+  id         String    @id @default(cuid())
+  sessionId  String
+  roomId     String
+  userId     String
+  status     String    @default("open") // open | resolved
+  resolvedBy String?
+  resolvedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  session BreakoutSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, status])
 }

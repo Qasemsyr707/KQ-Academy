@@ -62,7 +62,12 @@ export async function notifyActivity(liveId: string, kind: 'poll' | 'quiz' | 'qa
   const svc = roomService();
   if (!svc) return false;
   try {
-    await svc.sendData(roomName(liveId), new TextEncoder().encode(JSON.stringify({ t: kind })), DataPacket_Kind.RELIABLE, { topic: ACTIVITY_TOPIC });
+    const body = new TextEncoder().encode(JSON.stringify({ t: kind }));
+    await svc.sendData(roomName(liveId), body, DataPacket_Kind.RELIABLE, { topic: ACTIVITY_TOPIC });
+    // Students in breakout groups get the same notice (their clients also poll every few seconds).
+    let groups: { livekitRoom: string }[] = [];
+    try { groups = await prisma.breakoutRoom.findMany({ where: { liveClassId: liveId, status: 'OPEN' }, select: { livekitRoom: true } }); } catch { /* main room already notified */ }
+    for (const g of groups) await svc.sendData(g.livekitRoom, body, DataPacket_Kind.RELIABLE, { topic: ACTIVITY_TOPIC }).catch(() => undefined);
     return true;
   } catch { return false; }
 }

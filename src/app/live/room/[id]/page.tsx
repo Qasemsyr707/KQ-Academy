@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { LiveKitRoom, RoomAudioRenderer, useRoomContext } from '@livekit/components-react';
+import { AnnouncementBanner, BreakoutHostPanel, BreakoutStudentRoom, BreakoutVisit, useBreakoutMe, type MyBreakout } from '@/components/live/breakout/Breakout';
 import '@livekit/components-styles';
 import { DisconnectReason } from 'livekit-client';
 import { Loader2, PanelLeft, Radio } from 'lucide-react';
@@ -19,13 +20,19 @@ import {
 
 const WAIT_POLL_MS = 10_000;
 
-function AssistantTab({ liveId, board }: { liveId: string; board: ReturnType<typeof useClassroomBoard> }) {
+function AssistantTab({ liveId, board, onVisit }: { liveId: string; board: ReturnType<typeof useClassroomBoard>; onVisit: (roomId: string, s: { endsAt: string | null; closingAt: string | null; offset: number }) => void }) {
   const panel = useClassroomPanel(liveId);
-  return <><ParticipantsPanel panel={panel} /><h3 className="kqc-note" style={{ fontWeight: 700 }}>الرسم على السبورة</h3><BoardPermissions sync={board.sync} seats={panel.state?.participants ?? []} /></>;
+  return <><ParticipantsPanel panel={panel} /><BreakoutHostPanel liveId={liveId} onVisit={onVisit} /><h3 className="kqc-note" style={{ fontWeight: 700 }}>الرسم على السبورة</h3><BoardPermissions sync={board.sync} seats={panel.state?.participants ?? []} /></>;
 }
 
-function ViewerRoom({ liveId, initialSettings, assistant, onLeave }: { liveId: string; initialSettings: ClassroomSettings | null; assistant: boolean; onLeave: () => void }) {
+function ViewerRoom({ liveId, initialSettings, assistant, onLeave, breakout }: { liveId: string; initialSettings: ClassroomSettings | null; assistant: boolean; onLeave: () => void; breakout: MyBreakout | null }) {
   const room = useRoomContext();
+  const [visiting, setVisiting] = useState<{ roomId: string; endsAt: string | null; closingAt: string | null; offset: number } | null>(null);
+  const visit = (roomId: string, s: { endsAt: string | null; closingAt: string | null; offset: number }) => {
+    void room.localParticipant.setMicrophoneEnabled(false).catch(() => undefined);
+    void room.localParticipant.setCameraEnabled(false).catch(() => undefined);
+    setVisiting({ roomId, ...s });
+  };
   const [view, setView] = useState<StageView>('speaker');
   const [panelOpen, setPanelOpen] = useState(true);
   const [deviceError, setDeviceError] = useState('');
@@ -45,7 +52,7 @@ function ViewerRoom({ liveId, initialSettings, assistant, onLeave }: { liveId: s
     // Polls, quizzes and Q&A are independent of the chat and reaction switches.
     { id: 'activity', label: 'التفاعل', content: assistant ? <HostActivityPanel api={activity} /> : <StudentActivityTab api={activity} /> },
     { id: 'qa', label: 'الأسئلة', content: <QaPanel api={activity} /> },
-    ...(assistant ? [{ id: 'assist', label: 'إدارة (مساعد)', content: <AssistantTab liveId={liveId} board={board} /> }] : []),
+    ...(assistant ? [{ id: 'assist', label: 'إدارة (مساعد)', content: <AssistantTab liveId={liveId} board={board} onVisit={visit} /> }] : []),
     { id: 'devices', label: 'الأجهزة', content: <DeviceSettings /> },
   ];
   return (
@@ -66,6 +73,8 @@ function ViewerRoom({ liveId, initialSettings, assistant, onLeave }: { liveId: s
       </header>
       <ReconnectingBanner />
       <RecordingNotice notice={notice} />
+      {breakout && <AnnouncementBanner items={breakout.announcements} now={breakout.serverNow} />}
+      {breakout?.canRejoin && <p className="kqc-alert" role="status">مجموعتك ما زالت مفتوحة. <button type="button" className="kqc-btn" onClick={() => void fetch(`/api/live/${encodeURIComponent(liveId)}/breakout`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'rejoin' }) })}>العودة إلى المجموعة</button></p>}
       {deviceError && <p className="kqc-alert err" role="alert">{deviceError}</p>}
       <div className="kqc-body">
         <main className="kqc-stage" aria-label="المسرح الرئيسي" style={{ position: 'relative' }}>
@@ -74,7 +83,8 @@ function ViewerRoom({ liveId, initialSettings, assistant, onLeave }: { liveId: s
         </main>
         <SidePanel open={panelOpen} tabs={tabs} />
       </div>
-      <RoomAudioRenderer />
+      <RoomAudioRenderer muted={!!visiting} />
+      {visiting && <BreakoutVisit liveId={liveId} roomId={visiting.roomId} offset={visiting.offset} endsAt={visiting.endsAt} closingAt={visiting.closingAt} onLeave={() => setVisiting(null)} />}
       <nav className="kqc-bar" aria-label="أدوات الحصة">
         <HandButton liveId={liveId} />
         {/* Shown only once the host grants a source on the LiveKit server; state comes from LiveKit itself. */}
@@ -133,6 +143,9 @@ export default function LiveRoomPage() {
   useEffect(() => { alive.current = true; const first = setTimeout(load, 0); return () => { clearTimeout(first); alive.current = false; clearTimeout(timer.current); }; }, [load]);
 
   const rejoin = useCallback(() => { setEnded(null); setConnectError(''); setToken(''); setAttempt(a => a + 1); load(); }, [load]);
+  // Where the server says this student is. Leaving a group returns to the class with a fresh main token.
+  const onBreakoutMode = useCallback((mode: 'main' | 'room') => { if (mode === 'main') rejoin(); }, [rejoin]);
+  const breakout = useBreakoutMe(id, onBreakoutMode);
 
   const onDisconnected = useCallback((reason?: DisconnectReason) => {
     if (reason === DisconnectReason.CLIENT_INITIATED) return;
@@ -154,6 +167,11 @@ export default function LiveRoomPage() {
   if (!token) return <LiveNotice title="جاري الاتصال بالبث" message="نتحقق من اشتراكك في الكورس…" action={<Loader2 size={40} color="var(--primary)" className="kq-spin" />} />;
   if (!choices) return <ClassroomPreJoin title="الاستعداد لدخول الحصة" role="student" onJoin={setChoices} />;
 
+  // In a group: the class connection is not mounted at all (one LiveKit connection, one audio source).
+  if (breakout.me?.mode === 'room' && breakout.me.room) {
+    return <BreakoutStudentRoom liveId={id} me={breakout.me} offset={breakout.offset} choices={choices} reload={breakout.reload} />;
+  }
+
   return (
     // Students join without publishing; the host grants sources on the LiveKit server when needed.
     <LiveKitRoom key={attempt} serverUrl={serverUrl} token={token} connect options={options} video={false} audio={false}
@@ -161,7 +179,7 @@ export default function LiveRoomPage() {
       onDisconnected={onDisconnected}
       onError={e => setConnectError(`خطأ في الاتصال بخادم البث: ${e.message}`)}>
       <WhenLiveConnected>
-        <ViewerRoom liveId={id} initialSettings={settings} assistant={assistant}
+        <ViewerRoom liveId={id} initialSettings={settings} assistant={assistant} breakout={breakout.me}
           onLeave={() => setEnded({ title: 'غادرت الحصة', message: 'يمكنك العودة ما دامت الحصة قائمة.', rejoin: true })} />
       </WhenLiveConnected>
       <ConnectingScreen error={connectError} renderError={message => <><p role="alert" style={{ color: '#fca5a5' }}>{message}</p>

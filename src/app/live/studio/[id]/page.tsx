@@ -1,12 +1,13 @@
 'use client';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { LiveKitRoom, RoomAudioRenderer } from '@livekit/components-react';
+import { LiveKitRoom, RoomAudioRenderer, useRoomContext } from '@livekit/components-react';
 import '@livekit/components-styles';
 import { DisconnectReason } from 'livekit-client';
 import { Loader2, PanelLeft, Radio, StopCircle } from 'lucide-react';
 import { ChatBox, LiveNotice, useLiveChat } from '@/components/live/LiveRoomParts';
 import { Reactions, ShareClassButton, WhenLiveConnected, useClassEvents } from '@/components/live/ClassroomInteractions';
+import { BreakoutHostPanel, BreakoutVisit } from '@/components/live/breakout/Breakout';
 import { RecordingControl, RecordingList, useRecording } from '@/components/live/recording/ClassroomRecording';
 import { HostActivityPanel, QaPanel, useActivity } from '@/components/live/activity/ClassroomActivity';
 import LiveConnectionHelp from '@/components/live/LiveConnectionHelp';
@@ -41,6 +42,16 @@ function StudioRoom({ liveId, phase, startError, initialSettings, onEnd }: {
   const board = useClassroomBoard(liveId);
   const activity = useActivity(liveId);
   const recording = useRecording(liveId);
+  const mainRoom = useRoomContext();
+  const [visiting, setVisiting] = useState<{ roomId: string; endsAt: string | null; closingAt: string | null; offset: number } | null>(null);
+  // Visiting a group: the host stays connected to the class (so it never empties and its recording goes on)
+  // but with microphone, camera and screen off there, and the lecture audio muted locally.
+  const visit = (roomId: string, s: { endsAt: string | null; closingAt: string | null; offset: number }) => {
+    void mainRoom.localParticipant.setMicrophoneEnabled(false).catch(() => undefined);
+    void mainRoom.localParticipant.setCameraEnabled(false).catch(() => undefined);
+    void mainRoom.localParticipant.setScreenShareEnabled(false).catch(() => undefined);
+    setVisiting({ roomId, ...s });
+  };
   const [mode, setMode] = useStageMode(board.sync);
   useClassroomShortcuts({ p: () => setPanelOpen(v => !v) });
   const pending = panel.state?.participants.filter(p => p.status === 'pending').length ?? 0;
@@ -80,13 +91,15 @@ function StudioRoom({ liveId, phase, startError, initialSettings, onEnd }: {
           { id: 'people', label: `المشاركون${pending ? ` • ${pending} ينتظر` : ''}${hands ? ` • ✋${hands}` : ''}`, content: <ParticipantsPanel panel={panel} /> },
           { id: 'chat', label: 'الدردشة', content: <ChatBox chat={chat} /> },
           { id: 'activity', label: 'التفاعل', content: <HostActivityPanel api={activity} /> },
+          { id: 'breakout', label: 'الغرف الفرعية', content: <BreakoutHostPanel liveId={liveId} onVisit={visit} /> },
           { id: 'qa', label: `الأسئلة${openQuestions ? ` • ${openQuestions}` : ''}`, content: <QaPanel api={activity} /> },
           { id: 'board', label: 'السبورة', content: <BoardPermissions sync={board.sync} seats={panel.state?.participants ?? []} /> },
           { id: 'settings', label: 'الإعدادات', content: <><ClassSettingsPanel panel={panel} /><RecordingList rec={recording} /><DeviceSettings /></> },
         ]} />
       </div>
-      {/* The only audio renderer in the page: one element per remote track, never doubled. */}
-      <RoomAudioRenderer />
+      {/* The only audio renderer for the class: muted while the host visits a group, so two rooms are never heard at once. */}
+      <RoomAudioRenderer muted={!!visiting} />
+      {visiting && <BreakoutVisit liveId={liveId} roomId={visiting.roomId} offset={visiting.offset} endsAt={visiting.endsAt} closingAt={visiting.closingAt} onLeave={() => setVisiting(null)} />}
       <nav className="kqc-bar" aria-label="أدوات البث">
         <MediaToggles onError={setDeviceError} />
         <Reactions send={send} />
