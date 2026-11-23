@@ -8,6 +8,7 @@ import { Loader2, PanelLeft, Radio, StopCircle } from 'lucide-react';
 import { ChatBox, LiveNotice, useLiveChat } from '@/components/live/LiveRoomParts';
 import { Reactions, ShareClassButton, WhenLiveConnected, useClassEvents } from '@/components/live/ClassroomInteractions';
 import { BreakoutHostPanel, BreakoutVisit } from '@/components/live/breakout/Breakout';
+import { AttendanceLivePanel } from '@/components/live/attendance/Attendance';
 import { RecordingControl, RecordingList, useRecording } from '@/components/live/recording/ClassroomRecording';
 import { HostActivityPanel, QaPanel, useActivity } from '@/components/live/activity/ClassroomActivity';
 import LiveConnectionHelp from '@/components/live/LiveConnectionHelp';
@@ -92,6 +93,7 @@ function StudioRoom({ liveId, phase, startError, initialSettings, onEnd }: {
           { id: 'chat', label: 'الدردشة', content: <ChatBox chat={chat} /> },
           { id: 'activity', label: 'التفاعل', content: <HostActivityPanel api={activity} /> },
           { id: 'breakout', label: 'الغرف الفرعية', content: <BreakoutHostPanel liveId={liveId} onVisit={visit} /> },
+          { id: 'attendance', label: 'الحضور', content: <AttendanceLivePanel liveId={liveId} /> },
           { id: 'qa', label: `الأسئلة${openQuestions ? ` • ${openQuestions}` : ''}`, content: <QaPanel api={activity} /> },
           { id: 'board', label: 'السبورة', content: <BoardPermissions sync={board.sync} seats={panel.state?.participants ?? []} /> },
           { id: 'settings', label: 'الإعدادات', content: <><ClassSettingsPanel panel={panel} /><RecordingList rec={recording} /><DeviceSettings /></> },

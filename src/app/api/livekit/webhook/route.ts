@@ -3,6 +3,7 @@ import { WebhookReceiver } from 'livekit-server-sdk';
 import { enforceJoin } from '@/lib/live-classroom';
 import { applyEgressInfo } from '@/lib/live-recording';
 import { enforceBreakoutJoin } from '@/lib/live-breakout';
+import { attendanceFromWebhook } from '@/lib/live-attendance';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -16,6 +17,9 @@ const headers = { 'Cache-Control': 'no-store' };
  * egress_started / egress_updated / egress_ended update the class recording; each delivery is applied once
  * (keyed by the event id) and states only move forward, so redelivered or out-of-order events are harmless.
  * No file transfer happens here: a completed recording is only queued for the processing job.
+ * Attendance: participant_joined / participant_left / participant_connection_aborted / room_finished are
+ * stored once per event id (server time) and the student's attendance is rebuilt; someone removed by the
+ * seat check is not counted. The recorder and other non-human participants are never counted.
  */
 export async function POST(req: Request) {
   const key = process.env.LIVEKIT_API_KEY?.trim();
@@ -27,10 +31,14 @@ export async function POST(req: Request) {
   try { event = await new WebhookReceiver(key, secret).receive(body, req.headers.get('authorization') ?? undefined); }
   catch { return NextResponse.json({ error: 'invalid signature' }, { status: 401, headers }); }
   try {
+    let removed = false;
     if (event.event === 'participant_joined') {
       // "live_" rooms are classes, "bo_" rooms are breakout groups; each has its own admission rule.
-      if (event.room?.name?.startsWith('bo_')) await enforceBreakoutJoin(event.room.name, event.participant?.identity);
-      else await enforceJoin(event.room?.name, event.participant?.identity);
+      if (event.room?.name?.startsWith('bo_')) removed = await enforceBreakoutJoin(event.room.name, event.participant?.identity);
+      else removed = await enforceJoin(event.room?.name, event.participant?.identity);
+    }
+    if (!removed && ['participant_joined', 'participant_left', 'participant_connection_aborted', 'room_finished'].includes(event.event)) {
+      await attendanceFromWebhook(event as unknown as Parameters<typeof attendanceFromWebhook>[0]);
     }
     if ((event.event === 'egress_started' || event.event === 'egress_updated' || event.event === 'egress_ended') && event.egressInfo) {
       await applyEgressInfo(event.egressInfo, 'webhook', event.id ? `lk:${event.id}` : undefined);

@@ -4,6 +4,7 @@ import { LiveSessionError, transitionLiveSession } from '@/lib/live-sessions';
 import { closeLiveRoom, syncRoomSettings } from '@/lib/live-classroom';
 import { stopActiveRecordings } from '@/lib/live-recording';
 import { closeAllBreakouts } from '@/lib/live-breakout';
+import { closeClassAttendance } from '@/lib/live-attendance';
 
 const headers = { 'Cache-Control': 'private, no-store', Vary: 'Cookie, Authorization' };
 
@@ -25,8 +26,10 @@ export async function PATCH(req: Request, props: { params: Promise<{ id: string 
     const recordingsStopped = result.status === 'ended' ? await stopActiveRecordings(id, user.id).catch(() => 0) : undefined;
     const breakoutsClosed = result.status === 'ended' ? await closeAllBreakouts(id, user.id).catch(() => 0) : undefined;
     const roomClosed = result.status === 'ended' ? await closeLiveRoom(user.id, id) : undefined;
+    // Closes open attendance at the end time and freezes results; the scheduled reconciliation retries on failure.
+    const attendanceFinalized = result.status === 'ended' ? await closeClassAttendance(id, user.id).catch(() => null) : undefined;
     if (result.status === 'live') await syncRoomSettings(id).catch(() => undefined);
-    return NextResponse.json({ success: true, status: result.status, roomClosed, recordingsStopped, breakoutsClosed }, { headers });
+    return NextResponse.json({ success: true, status: result.status, roomClosed, recordingsStopped, breakoutsClosed, attendanceFinalized }, { headers });
   } catch (error) {
     if (error instanceof RequestUserError || error instanceof LiveSessionError) return NextResponse.json({ error: error.message }, { status: error.status, headers });
     console.error('[live status]', error instanceof Error ? error.message : error);

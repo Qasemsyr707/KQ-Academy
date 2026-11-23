@@ -3,6 +3,7 @@ import { BunnyServerError, bunnyApiBase, bunnyLibrary, getBunnyVideo } from '@/l
 import { RecordingStorageError, deleteRecordingSource, headRecording, openRecording } from '@/lib/recording-storage';
 import { reconcileStale } from '@/lib/live-recording';
 import { settleBreakouts } from '@/lib/live-breakout';
+import { reconcileAttendance } from '@/lib/live-attendance';
 
 /**
  * Recording processing job: private storage → Bunny Stream. Runs from the authenticated worker endpoint
@@ -160,6 +161,17 @@ export async function cleanupSources(limit = 5) {
 
 /** One scheduler tick: reconcile LiveKit state, advance processing jobs, apply retention. */
 export async function runRecordingJobs(limit = 3) {
+  let recording: Awaited<ReturnType<typeof recordingTick>> | null = null;
+  let failure: unknown = null;
+  try { recording = await recordingTick(limit); } catch (error) { failure = error; }
+  // Attendance runs on every tick even when the recording work failed (Bunny/storage), and after it, so it
+  // never delays a recording lease. It also has its own endpoint: /api/internal/attendance/run.
+  const attendance = await reconcileAttendance().catch(() => null);
+  if (failure) throw failure;
+  return { ...recording!, attendance };
+}
+
+async function recordingTick(limit: number) {
   const reconciled = await reconcileStale().catch(() => 0);
   const results: Record<string, string> = {};
   for (const id of await lease(limit)) results[id] = await processRecording(id);

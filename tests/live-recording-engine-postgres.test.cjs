@@ -85,7 +85,7 @@ test('recording engine, pipeline and replay', { skip, timeout: 240000 }, async t
   });
   const cache = new Map();
   const mocks = {
-    '@/lib/db': { prisma }, 'livekit-server-sdk': { ...sdk, EgressClient },
+    '@/lib/db': { prisma }, 'livekit-server-sdk': { ...sdk, EgressClient, RoomServiceClient: class { async listParticipants() { return []; } async removeParticipant() {} async sendData() {} async deleteRoom() {} } },
     '@/lib/rate-limit': { consume: () => ({ allowed: true, retryAfter: 0 }) },
     '@/lib/auth': { authOptions: {} }, 'next-auth': { getServerSession: async () => null },
   };

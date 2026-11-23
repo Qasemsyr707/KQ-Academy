@@ -38,7 +38,7 @@ model User {
   // Subscriptions
   subscriptions UserSubscription[]
 
-  coursesAsInstructor   Course[]               @relation("InstructorCourses")
+  coursesAsInstructor   Course[]                @relation("InstructorCourses")
   enrollments           Enrollment[]
   payments              Payment[]
   reviews               Review[]
@@ -56,10 +56,11 @@ model User {
   shortComments         ShortComment[]
   liveClasses           LiveClass[]
   liveClassSeats        LiveClassParticipant[]
-  matchmakingRequests   MatchmakingRequest[]   @relation("UserMatchmaking")
-  matchedWithRequests   MatchmakingRequest[]   @relation("UserMatchedWith")
+  matchmakingRequests   MatchmakingRequest[]    @relation("UserMatchmaking")
+  matchedWithRequests   MatchmakingRequest[]    @relation("UserMatchedWith")
   notifications         Notification[]
   lessonProgress        LessonProgress[]
+  liveAttendance        LiveAttendanceSession[]
 }
 
 // Snapshot IDs deliberately have no FK: deleting an account must not erase audit history.
@@ -564,17 +565,19 @@ model LiveClass {
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
 
-  instructor   User                   @relation(fields: [instructorId], references: [id], onDelete: Cascade)
-  course       Course                 @relation(fields: [courseId], references: [id], onDelete: Cascade)
-  lesson       Lesson?                @relation(fields: [lessonId], references: [id], onDelete: SetNull)
-  participants LiveClassParticipant[]
-  auditLogs    LiveClassAuditLog[]
-  boards       LiveBoard[]
-  breakouts    BreakoutSession[]
-  polls        LivePoll[]
-  liveQuizzes  LiveQuiz[]
-  questions    LiveQuestion[]
-  recordings   LiveRecording[]
+  instructor       User                    @relation(fields: [instructorId], references: [id], onDelete: Cascade)
+  course           Course                  @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  lesson           Lesson?                 @relation(fields: [lessonId], references: [id], onDelete: SetNull)
+  participants     LiveClassParticipant[]
+  auditLogs        LiveClassAuditLog[]
+  boards           LiveBoard[]
+  breakouts        BreakoutSession[]
+  polls            LivePoll[]
+  liveQuizzes      LiveQuiz[]
+  questions        LiveQuestion[]
+  recordings       LiveRecording[]
+  attendance       LiveAttendanceSession[]
+  attendanceEvents LiveAttendanceEvent[]
 
   @@index([instructorId, status])
   @@index([courseId, status])
@@ -1234,4 +1237,106 @@ model BreakoutHelpRequest {
   session BreakoutSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
 
   @@index([sessionId, status])
+}
+
+// KQ Classroom Pro — attendance. Raw LiveKit/reconciliation events are the single source of truth;
+// intervals and per-student summaries are derived from them (rebuildable, auditable). Never changes
+// course progress or certificates.
+
+/// One connection fact (join/leave/abort/room end/reconciliation). Idempotent on eventKey.
+model LiveAttendanceEvent {
+  id             String   @id @default(cuid())
+  liveClassId    String
+  userId         String
+  scope          String // "main" or a BreakoutRoom id
+  kind           String // join | leave | abort | room_finished | class_ended | seen | missing
+  participantSid String?
+  source         String // webhook | reconcile | system
+  eventKey       String   @unique
+  occurredAt     DateTime // LiveKit server time (or our server time); never the student's clock
+  receivedAt     DateTime @default(now())
+
+  liveClass LiveClass @relation(fields: [liveClassId], references: [id], onDelete: Cascade)
+
+  @@index([liveClassId, userId, occurredAt])
+  @@index([receivedAt])
+}
+
+/// Derived: one continuous presence in one room. Rebuilt from events, never edited by hand.
+model LiveAttendanceInterval {
+  id          String                @id @default(cuid())
+  liveClassId String
+  userId      String
+  scope       String
+  joinedAt    DateTime
+  leftAt      DateTime?
+  endReason   String? // leave | abort | replaced | room_finished | class_ended | missing
+  certainty   String                @default("confirmed") // confirmed | estimated
+  session     LiveAttendanceSession @relation(fields: [liveClassId, userId], references: [liveClassId, userId], onDelete: Cascade)
+
+  @@index([liveClassId, userId, joinedAt])
+}
+
+/// Derived per student per class summary (plus the frozen result once the class is finalised).
+model LiveAttendanceSession {
+  id             String    @id @default(cuid())
+  liveClassId    String
+  userId         String
+  firstJoinAt    DateTime?
+  lastLeaveAt    DateTime?
+  connected      Boolean   @default(false)
+  totalSec       Int       @default(0)
+  mainSec        Int       @default(0)
+  breakoutSec    Int       @default(0)
+  bridgedSec     Int       @default(0)
+  estimatedSec   Int       @default(0)
+  disconnects    Int       @default(0)
+  reconnects     Int       @default(0)
+  rooms          Json      @default("[]")
+  computedAt     DateTime  @default(now())
+  finalStatus    String? // frozen when the class is finalised
+  finalPercent   Float?
+  finalPolicy    Json?
+  finalizedAt    DateTime?
+  overrideStatus String? // latest instructor correction (see LiveAttendanceAdjustment)
+
+  liveClass   LiveClass                  @relation(fields: [liveClassId], references: [id], onDelete: Cascade)
+  user        User                       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  intervals   LiveAttendanceInterval[]
+  adjustments LiveAttendanceAdjustment[]
+
+  @@unique([liveClassId, userId])
+  @@index([userId])
+}
+
+/// Thresholds chosen by the instructor for a course or one class. Null = not used.
+model LiveAttendancePolicy {
+  id                 String   @id @default(cuid())
+  scopeKey           String   @unique // course:<id> | class:<id>
+  courseId           String?
+  liveClassId        String?
+  minPercent         Int? // below: partial attendance
+  absentBelowPercent Int? // below: absent
+  lateAfterSec       Int?
+  earlyLeaveSec      Int?
+  graceSec           Int      @default(20)
+  updatedBy          String
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+}
+
+/// Append-only: every manual correction with its reason. Updates are refused by a database trigger.
+model LiveAttendanceAdjustment {
+  id             String   @id @default(cuid())
+  liveClassId    String
+  userId         String
+  actorId        String
+  previousStatus String?
+  newStatus      String
+  reason         String
+  createdAt      DateTime @default(now())
+
+  session LiveAttendanceSession @relation(fields: [liveClassId, userId], references: [liveClassId, userId], onDelete: Cascade)
+
+  @@index([liveClassId, userId, createdAt])
 }

@@ -4,8 +4,9 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { loadTs } = require('./load-ts.cjs');
 
-function harness({ verify = true, enforceError = null, egressError = null } = {}) {
+function harness({ verify = true, enforceError = null, egressError = null, kicked = true, attendanceError = null } = {}) {
   const joins = [];
+  const attendance = [];
   const egress = [];
   const groups = [];
   class WebhookReceiver {
@@ -17,13 +18,14 @@ function harness({ verify = true, enforceError = null, egressError = null } = {}
   }
   const route = loadTs('../src/app/api/livekit/webhook/route.ts', {
     'livekit-server-sdk': { WebhookReceiver },
-    '@/lib/live-breakout': { enforceBreakoutJoin: async (room, identity) => { groups.push([room, identity]); return true; } },
+    '@/lib/live-breakout': { enforceBreakoutJoin: async (room, identity) => { groups.push([room, identity]); return kicked; } },
+    '@/lib/live-attendance': { attendanceFromWebhook: async e => { if (attendanceError) throw attendanceError; attendance.push([e.event, e.room?.name, e.participant?.identity]); return 1; } },
     '@/lib/live-recording': { applyEgressInfo: async (info, source, key) => { if (egressError) throw egressError; egress.push([info.egressId, source, key]); return 'r1'; } },
-    '@/lib/live-classroom': { enforceJoin: async (room, identity) => { if (enforceError) throw enforceError; joins.push([room, identity]); return true; } },
+    '@/lib/live-classroom': { enforceJoin: async (room, identity) => { if (enforceError) throw enforceError; joins.push([room, identity]); return kicked; } },
   });
   const post = (event, auth = 'signed') => route.POST(new Request('https://academy.test/api/livekit/webhook', {
     method: 'POST', headers: auth ? { authorization: auth } : {}, body: JSON.stringify(event) }));
-  return { post, joins, egress, groups };
+  return { post, joins, egress, groups, attendance };
 }
 
 test.beforeEach(() => { process.env.LIVEKIT_API_KEY = 'k'; process.env.LIVEKIT_API_SECRET = 's'; });
@@ -88,4 +90,23 @@ test('breakout rooms ("bo_") use the breakout admission rule and are never treat
   await h.post({ event: 'participant_joined', room: { name: 'live_c1' }, participant: { identity: 's2' } });
   assert.deepEqual(h.joins, [['live_c1', 's2']]);
   assert.equal(h.groups.length, 1);
+});
+
+test('attendance: admitted joins, leaves, aborted connections and room ends are recorded; removed joins are not; failures retry', async () => {
+  const h = harness({ kicked: false });
+  const ev = (event, room = 'live_c1') => ({ event, id: `EV_${event}`, room: { name: room }, participant: { identity: 's1', sid: 'PA_1' } });
+  for (const name of ['participant_joined', 'participant_left', 'participant_connection_aborted', 'room_finished']) assert.equal((await h.post(ev(name))).status, 200);
+  assert.equal((await h.post(ev('participant_joined', 'bo_r1'))).status, 200);
+  assert.deepEqual(h.attendance.map(a => a[0]), ['participant_joined', 'participant_left', 'participant_connection_aborted', 'room_finished', 'participant_joined']);
+  assert.equal((await h.post(ev('track_published'))).status, 200);
+  assert.equal(h.attendance.length, 5, 'other events are not attendance');
+  assert.equal((await h.post(ev('participant_left'), 'forged')).status, 401);
+  assert.equal(h.attendance.length, 5, 'unsigned events never reach attendance');
+  const kicked = harness({ kicked: true });
+  await kicked.post(ev('participant_joined'));
+  assert.deepEqual(kicked.attendance, [], 'someone removed by the seat check is not counted');
+  const down = harness({ kicked: false, attendanceError: new Error('db down') });
+  const orig = console.error; console.error = () => {};
+  try { assert.equal((await down.post(ev('participant_left'))).status, 503, 'LiveKit redelivers'); }
+  finally { console.error = orig; }
 });
