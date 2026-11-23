@@ -573,6 +573,7 @@ model LiveClass {
   polls        LivePoll[]
   liveQuizzes  LiveQuiz[]
   questions    LiveQuestion[]
+  recordings   LiveRecording[]
 
   @@index([instructorId, status])
   @@index([courseId, status])
@@ -1026,4 +1027,87 @@ model LiveQuestionVote {
   question LiveQuestion @relation(fields: [questionId], references: [id], onDelete: Cascade)
 
   @@unique([questionId, userId])
+}
+
+// KQ Classroom Pro — recordings. LiveKit Egress writes to private S3-compatible storage; a resumable job
+// verifies the file and moves it to Bunny Stream; students replay through Bunny's signed embed only.
+// Recording progress is separate from lesson progress (it never changes completion or certificates).
+model LiveRecording {
+  id               String    @id @default(cuid())
+  liveClassId      String
+  courseId         String
+  instructorId     String
+  part             Int       @default(1) // a long class continues in a new part when an egress limit is reached
+  requestKey       String    @unique // idempotency key of the start request
+  egressId         String?   @unique
+  status           String    @default("PENDING") // PENDING STARTING RECORDING STOPPING PROCESSING READY | FAILED CANCELLED
+  egressStatus     Int?
+  objectKey        String    @unique // private storage key; never exposed to students
+  fileSize         BigInt?
+  durationMs       Int?
+  startedAt        DateTime?
+  endedAt          DateTime?
+  stopRequestedAt  DateTime?
+  processingStatus String    @default("none") // none queued verified uploading bunny_processing ready failed
+  bunnyVideoId     String?   @unique
+  errorCode        String?
+  retryCount       Int       @default(0)
+  nextAttemptAt    DateTime?
+  lockedUntil      DateTime?
+  visibility       String    @default("course") // course | hidden
+  sourceDeletedAt  DateTime?
+  lastEventAt      DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  liveClass LiveClass               @relation(fields: [liveClassId], references: [id], onDelete: Cascade)
+  events    LiveRecordingEvent[]
+  markers   LiveRecordingMarker[]
+  progress  LiveRecordingProgress[]
+
+  @@index([liveClassId, status])
+  @@index([courseId, status])
+  @@index([processingStatus, nextAttemptAt])
+}
+
+model LiveRecordingEvent {
+  id          String   @id @default(cuid())
+  recordingId String
+  source      String // webhook | api | reconcile | worker
+  type        String
+  eventKey    String?  @unique // LiveKit webhook event id: a redelivered event is applied once
+  detail      Json?
+  createdAt   DateTime @default(now())
+
+  recording LiveRecording @relation(fields: [recordingId], references: [id], onDelete: Cascade)
+
+  @@index([recordingId, createdAt])
+}
+
+model LiveRecordingMarker {
+  id          String   @id @default(cuid())
+  recordingId String
+  offsetMs    Int
+  kind        String // page | stage | poll | quiz | question
+  refId       String?
+  label       String?
+  createdAt   DateTime @default(now())
+
+  recording LiveRecording @relation(fields: [recordingId], references: [id], onDelete: Cascade)
+
+  @@index([recordingId, offsetMs])
+}
+
+model LiveRecordingProgress {
+  id          String   @id @default(cuid())
+  recordingId String
+  userId      String
+  positionSec Int      @default(0)
+  durationSec Int?
+  completed   Boolean  @default(false)
+  updatedAt   DateTime @updatedAt
+
+  recording LiveRecording @relation(fields: [recordingId], references: [id], onDelete: Cascade)
+
+  @@unique([recordingId, userId])
 }

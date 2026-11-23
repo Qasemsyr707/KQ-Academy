@@ -7,6 +7,7 @@ import { DisconnectReason } from 'livekit-client';
 import { Loader2, PanelLeft, Radio, StopCircle } from 'lucide-react';
 import { ChatBox, LiveNotice, useLiveChat } from '@/components/live/LiveRoomParts';
 import { Reactions, ShareClassButton, WhenLiveConnected, useClassEvents } from '@/components/live/ClassroomInteractions';
+import { RecordingControl, RecordingList, useRecording } from '@/components/live/recording/ClassroomRecording';
 import { HostActivityPanel, QaPanel, useActivity } from '@/components/live/activity/ClassroomActivity';
 import LiveConnectionHelp from '@/components/live/LiveConnectionHelp';
 import { ClassroomMainStage, StageModeSwitch, useClassroomBoard, useStageMode } from '@/components/live/whiteboard/ClassroomBoard';
@@ -39,6 +40,7 @@ function StudioRoom({ liveId, phase, startError, initialSettings, onEnd }: {
   const settings = useClassroomSettings(initialSettings);
   const board = useClassroomBoard(liveId);
   const activity = useActivity(liveId);
+  const recording = useRecording(liveId);
   const [mode, setMode] = useStageMode(board.sync);
   useClassroomShortcuts({ p: () => setPanelOpen(v => !v) });
   const pending = panel.state?.participants.filter(p => p.status === 'pending').length ?? 0;
@@ -61,6 +63,7 @@ function StudioRoom({ liveId, phase, startError, initialSettings, onEnd }: {
           {reaction && settings?.reactionsEnabled !== false && <span className="kqc-chip gold" role="status">{reaction}</span>}
         </div>
         <div className="kqc-row">
+          {phase === 'live' && <RecordingControl rec={recording} />}
           <StageModeSwitch mode={mode} setMode={setMode} />
           {mode === 'video' && <ViewSwitcher view={view} setView={setView} />}
           <button type="button" onClick={() => void end()} disabled={ending} className="kqc-btn danger">
@@ -79,7 +82,7 @@ function StudioRoom({ liveId, phase, startError, initialSettings, onEnd }: {
           { id: 'activity', label: 'التفاعل', content: <HostActivityPanel api={activity} /> },
           { id: 'qa', label: `الأسئلة${openQuestions ? ` • ${openQuestions}` : ''}`, content: <QaPanel api={activity} /> },
           { id: 'board', label: 'السبورة', content: <BoardPermissions sync={board.sync} seats={panel.state?.participants ?? []} /> },
-          { id: 'settings', label: 'الإعدادات', content: <><ClassSettingsPanel panel={panel} /><DeviceSettings /></> },
+          { id: 'settings', label: 'الإعدادات', content: <><ClassSettingsPanel panel={panel} /><RecordingList rec={recording} /><DeviceSettings /></> },
         ]} />
       </div>
       {/* The only audio renderer in the page: one element per remote track, never doubled. */}

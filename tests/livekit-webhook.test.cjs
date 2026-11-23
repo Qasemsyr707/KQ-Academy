@@ -4,8 +4,9 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { loadTs } = require('./load-ts.cjs');
 
-function harness({ verify = true, enforceError = null } = {}) {
+function harness({ verify = true, enforceError = null, egressError = null } = {}) {
   const joins = [];
+  const egress = [];
   class WebhookReceiver {
     constructor(key, secret) { this.ok = key === 'k' && secret === 's'; }
     async receive(body, auth) {
@@ -15,11 +16,12 @@ function harness({ verify = true, enforceError = null } = {}) {
   }
   const route = loadTs('../src/app/api/livekit/webhook/route.ts', {
     'livekit-server-sdk': { WebhookReceiver },
+    '@/lib/live-recording': { applyEgressInfo: async (info, source, key) => { if (egressError) throw egressError; egress.push([info.egressId, source, key]); return 'r1'; } },
     '@/lib/live-classroom': { enforceJoin: async (room, identity) => { if (enforceError) throw enforceError; joins.push([room, identity]); return true; } },
   });
   const post = (event, auth = 'signed') => route.POST(new Request('https://academy.test/api/livekit/webhook', {
     method: 'POST', headers: auth ? { authorization: auth } : {}, body: JSON.stringify(event) }));
-  return { post, joins };
+  return { post, joins, egress };
 }
 
 test.beforeEach(() => { process.env.LIVEKIT_API_KEY = 'k'; process.env.LIVEKIT_API_SECRET = 's'; });
@@ -43,4 +45,35 @@ test('missing keys fail closed and a processing failure asks LiveKit to retry', 
   finally { console.error = orig; }
   delete process.env.LIVEKIT_API_SECRET;
   assert.equal((await harness().post({ event: 'participant_joined' })).status, 503);
+});
+
+test('signed egress events update the recording once per event id; unsigned ones never do; failures retry', async () => {
+  const h = harness();
+  const info = { egressId: 'EG_1', status: 3, roomName: 'live_c1' };
+  for (const name of ['egress_started', 'egress_updated', 'egress_ended']) {
+    assert.equal((await h.post({ event: name, id: `EV_${name}`, egressInfo: info })).status, 200);
+  }
+  assert.deepEqual(h.egress, [['EG_1', 'webhook', 'lk:EV_egress_started'], ['EG_1', 'webhook', 'lk:EV_egress_updated'], ['EG_1', 'webhook', 'lk:EV_egress_ended']]);
+  assert.equal((await h.post({ event: 'egress_ended', id: 'EV_x', egressInfo: info }, 'forged')).status, 401);
+  assert.equal(h.egress.length, 3);
+  const down = harness({ egressError: new Error('db down') });
+  const orig = console.error; console.error = () => {};
+  try { assert.equal((await down.post({ event: 'egress_ended', id: 'EV_y', egressInfo: info })).status, 503, 'LiveKit redelivers'); }
+  finally { console.error = orig; }
+});
+
+test('recording worker endpoint: disabled without a secret, refuses wrong or missing bearer tokens', async () => {
+  const runs = [];
+  const route = loadTs('../src/app/api/internal/recordings/run/route.ts', { '@/lib/recording-pipeline': { runRecordingJobs: async () => { runs.push(1); return { processed: {} }; } } });
+  const call = auth => route.POST(new Request('https://academy.test/api/internal/recordings/run', { method: 'POST', headers: auth ? { authorization: auth } : {} }));
+  delete process.env.RECORDING_WORKER_SECRET;
+  assert.equal((await call('Bearer x')).status, 503);
+  process.env.RECORDING_WORKER_SECRET = 'w'.repeat(40);
+  assert.equal((await call(null)).status, 401);
+  assert.equal((await call(`Bearer ${'w'.repeat(39)}x`)).status, 401);
+  assert.equal((await call(`Bearer ${'w'.repeat(40)}`)).status, 200);
+  process.env.RECORDING_WORKER_SECRET = 'short';
+  assert.equal((await call('Bearer short')).status, 401, 'a weak secret is never accepted');
+  assert.equal(runs.length, 1);
+  delete process.env.RECORDING_WORKER_SECRET;
 });

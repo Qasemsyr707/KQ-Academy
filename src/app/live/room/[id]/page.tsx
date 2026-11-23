@@ -7,6 +7,7 @@ import { DisconnectReason } from 'livekit-client';
 import { Loader2, PanelLeft, Radio } from 'lucide-react';
 import { ChatBox, LiveNotice, useLiveChat } from '@/components/live/LiveRoomParts';
 import { Reactions, ShareClassButton, WhenLiveConnected, useClassEvents } from '@/components/live/ClassroomInteractions';
+import { RecordingNotice, useRecordingNotice } from '@/components/live/recording/ClassroomRecording';
 import { HostActivityPanel, QaPanel, StudentActivityOverlay, StudentActivityTab, useActivity } from '@/components/live/activity/ClassroomActivity';
 import { ClassroomMainStage, StageModeSwitch, useClassroomBoard, useStageMode } from '@/components/live/whiteboard/ClassroomBoard';
 import { BoardPermissions } from '@/components/live/whiteboard/Whiteboard';
@@ -33,6 +34,7 @@ function ViewerRoom({ liveId, initialSettings, assistant, onLeave }: { liveId: s
   const settings = useClassroomSettings(initialSettings);
   const board = useClassroomBoard(liveId);
   const activity = useActivity(liveId);
+  const notice = useRecordingNotice(liveId);
   const [mode, setMode] = useStageMode(board.sync);
   useClassroomShortcuts({ p: () => setPanelOpen(v => !v) });
   const chatOn = settings?.chatEnabled !== false || assistant;
@@ -63,6 +65,7 @@ function ViewerRoom({ liveId, initialSettings, assistant, onLeave }: { liveId: s
         </div>
       </header>
       <ReconnectingBanner />
+      <RecordingNotice notice={notice} />
       {deviceError && <p className="kqc-alert err" role="alert">{deviceError}</p>}
       <div className="kqc-body">
         <main className="kqc-stage" aria-label="المسرح الرئيسي" style={{ position: 'relative' }}>
@@ -75,7 +78,8 @@ function ViewerRoom({ liveId, initialSettings, assistant, onLeave }: { liveId: s
       <nav className="kqc-bar" aria-label="أدوات الحصة">
         <HandButton liveId={liveId} />
         {/* Shown only once the host grants a source on the LiveKit server; state comes from LiveKit itself. */}
-        <MediaToggles screenAllowed={settings?.screenShareAllowed !== false} onError={setDeviceError} />
+        {/* While recording, media controls appear only after the student confirmed the recording notice. */}
+        {notice.acknowledged && <MediaToggles screenAllowed={settings?.screenShareAllowed !== false} onError={setDeviceError} />}
         {reactionsOn && <Reactions send={send} />}
         <ShareClassButton liveId={liveId} />
         <button type="button" className="kqc-btn" aria-pressed={panelOpen} onClick={() => setPanelOpen(v => !v)} title="اللوحة الجانبية (Alt+P)">

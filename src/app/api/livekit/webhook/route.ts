@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { WebhookReceiver } from 'livekit-server-sdk';
 import { enforceJoin } from '@/lib/live-classroom';
+import { applyEgressInfo } from '@/lib/live-recording';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -11,6 +12,9 @@ const headers = { 'Cache-Control': 'no-store' };
  * The signature is verified with the project's API key/secret; unsigned or forged requests are rejected.
  * On participant_joined, anyone whose class seat is not admitted is removed immediately, whether or not
  * the host's panel is open. Safe to retry: removal is idempotent.
+ * egress_started / egress_updated / egress_ended update the class recording; each delivery is applied once
+ * (keyed by the event id) and states only move forward, so redelivered or out-of-order events are harmless.
+ * No file transfer happens here: a completed recording is only queued for the processing job.
  */
 export async function POST(req: Request) {
   const key = process.env.LIVEKIT_API_KEY?.trim();
@@ -23,6 +27,9 @@ export async function POST(req: Request) {
   catch { return NextResponse.json({ error: 'invalid signature' }, { status: 401, headers }); }
   try {
     if (event.event === 'participant_joined') await enforceJoin(event.room?.name, event.participant?.identity);
+    if ((event.event === 'egress_started' || event.event === 'egress_updated' || event.event === 'egress_ended') && event.egressInfo) {
+      await applyEgressInfo(event.egressInfo, 'webhook', event.id ? `lk:${event.id}` : undefined);
+    }
     return NextResponse.json({ ok: true }, { headers });
   } catch (error) {
     console.error('[livekit webhook]', error instanceof Error ? error.name : 'unknown');

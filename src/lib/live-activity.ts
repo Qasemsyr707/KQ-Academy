@@ -4,6 +4,7 @@ import { prisma } from '@/lib/db';
 import { ClassroomError, roomName, roomService } from '@/lib/live-classroom';
 import { boardAccess } from '@/lib/live-whiteboard';
 import { consume } from '@/lib/rate-limit';
+import { markRecording } from '@/lib/live-recording';
 
 /**
  * KQ Classroom Pro — interactive learning: live polls, live quizzes and Q&A.
@@ -97,6 +98,7 @@ export async function pollAction(actor: Actor, liveId: string, body: unknown) {
         allowChange: raw.allowChange === true, showResults, closesAt: seconds ? new Date(Date.now() + seconds * 1000) : null,
       } });
       await audit(liveId, actor.id, 'poll.create', { pollId: poll.id });
+      await markRecording(liveId, 'poll', poll.id, poll.question);
       await notifyActivity(liveId, 'poll');
       return { pollId: poll.id };
     }
@@ -264,6 +266,7 @@ export async function quizAction(actor: Actor, liveId: string, body: unknown) {
         data: { status: 'open', openedAt: now, endsAt: new Date(now.getTime() + quiz.durationSec * 1000) } });
       if (!result.count) fail(409, 'لا يمكن فتح هذا الاختبار مرة أخرى');
       await audit(liveId, actor.id, 'quiz.open', { quizId: quiz.id });
+      await markRecording(liveId, 'quiz', quiz.id, quiz.title);
       await notifyActivity(liveId, 'quiz');
       return { opened: true };
     }
@@ -369,6 +372,7 @@ export async function questionAction(actor: Actor, liveId: string, body: unknown
       try {
         const q = await prisma.liveQuestion.create({ data: { liveClassId: liveId, userId: actor.id, clientId: key, text: value } });
         await notifyActivity(liveId, 'qa');
+        await markRecording(liveId, 'question', q.id, null);
         return { questionId: q.id, duplicate: false };
       } catch (error) {
         if ((error as { code?: string }).code !== 'P2002') throw error;

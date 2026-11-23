@@ -5,6 +5,7 @@ import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
 import { ClassroomError, classroomAccess, roomName, roomService } from '@/lib/live-classroom';
 import { consume } from '@/lib/rate-limit';
+import { markRecording } from '@/lib/live-recording';
 import { MAX_DOCUMENT_BYTES, isPrivateFileId, readPrivateFile, storePrivateFile } from '@/lib/private-file-storage';
 import {
   BoardInputError, PAGE_WIDTH, applyAll, applyOp, emptyState, mayModify, parseNewElement, parseOpRequest, parsePatch,
@@ -292,6 +293,7 @@ export async function controlBoard(actor: Actor, id: string, body: unknown) {
     case 'stage':
       if (raw.value !== 'video' && raw.value !== 'board') throw new ClassroomError(400, 'عرض غير صالح');
       await prisma.liveBoard.update({ where: { id: board.id }, data: { stage: raw.value } });
+      await markRecording(id, 'stage', null, raw.value === 'board' ? 'السبورة' : 'الفيديو');
       break;
     case 'theme':
       if (raw.value !== 'light' && raw.value !== 'dark') throw new ClassroomError(400, 'مظهر غير صالح');
@@ -302,6 +304,7 @@ export async function controlBoard(actor: Actor, id: string, body: unknown) {
       const page = await prisma.liveBoardPage.findFirst({ where: { id: pageId, boardId: board.id }, select: { id: true } });
       if (!page) throw new ClassroomError(404, 'الصفحة غير موجودة');
       await prisma.liveBoard.update({ where: { id: board.id }, data: { activePageId: page.id } });
+      await markRecording(id, 'page', page.id, null);
       break;
     }
     case 'addPage': {
@@ -377,4 +380,33 @@ export async function exportBoard(actor: Actor, id: string) {
   const data = await readBoard(actor, id);
   await prisma.liveClassAuditLog.create({ data: { liveClassId: id, actorId: actor.id, action: 'board.export', detail: { seq: board.seq } } });
   return data;
+}
+
+// ---------------------------------------------------------------- recording template (read-only)
+
+/**
+ * The board as the recording template draws it: pages, stage, theme and drawings only. No grants, no
+ * permissions and no participant names. The caller has already verified the template token.
+ */
+export async function readBoardForRecording(liveId: string, after?: number) {
+  const session = await prisma.liveClass.findUnique({ where: { id: liveId }, select: { id: true, course: { select: { id: true } } } });
+  if (!session) throw new ClassroomError(404, 'الجلسة غير موجودة');
+  const board = await ensureBoard(session);
+  const pages = await prisma.liveBoardPage.findMany({ where: { boardId: board.id }, orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+    select: { id: true, position: true, kind: true, fileId: true, pdfPage: true, width: true, height: true } });
+  const info = { seq: board.seq, theme: board.theme, stage: board.stage, activePageId: board.activePageId, pages };
+  if (after !== undefined && Number.isInteger(after) && after >= 0 && after <= board.seq && board.seq - after <= MAX_OPS_PER_FETCH) {
+    const ops = await prisma.liveBoardOp.findMany({ where: { boardId: board.id, seq: { gt: after, lte: board.seq } }, orderBy: { seq: 'asc' }, select: OP_FIELDS });
+    return { ...info, ops: ops.map(toOp) };
+  }
+  return { ...info, state: await stateAt(prisma, board.id, board.seq) };
+}
+
+export async function readBoardPdfForRecording(liveId: string, fileId: string) {
+  if (!isPrivateFileId(fileId)) throw new ClassroomError(404, 'الملف غير موجود');
+  const board = await prisma.liveBoard.findUnique({ where: { liveClassId: liveId }, select: { id: true } });
+  const row = board ? await prisma.liveBoardFile.findFirst({ where: { id: fileId, boardId: board.id }, select: { id: true } }) : null;
+  const file = row ? await readPrivateFile(fileId) : null;
+  if (!file || file.metadata.mimeType !== 'application/pdf') throw new ClassroomError(404, 'الملف غير موجود');
+  return file.bytes;
 }

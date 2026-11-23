@@ -53,7 +53,7 @@ type Draft = { kind: ElementKind; points: number[] } | null;
 const strip = (e: BoardElement) => ({ id: e.id, kind: e.kind, color: e.color, width: e.width, points: e.points, ...(e.kind === 'text' ? { text: e.text, size: e.size } : {}) });
 const moved = (points: number[], dx: number, dy: number) => points.map((v, i) => Math.round((v + (i % 2 ? dy : dx)) * 10) / 10);
 
-function ElementShape({ e, theme, selected }: { e: BoardElement; theme: Theme; selected: boolean }) {
+export function ElementShape({ e, theme, selected }: { e: BoardElement; theme: Theme; selected: boolean }) {
   const color = inkFor(e.color, theme);
   const common = { 'data-id': e.id, stroke: color, strokeWidth: e.width, fill: 'none', strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const,
     style: { pointerEvents: 'visibleStroke' as const }, filter: selected ? 'drop-shadow(0 0 4px #c9a45c)' : undefined };
@@ -76,7 +76,7 @@ function ElementShape({ e, theme, selected }: { e: BoardElement; theme: Theme; s
   }
 }
 
-function PdfBackground({ page, url }: { page: BoardPage; url: string }) {
+export function PdfBackground({ page, url }: { page: BoardPage; url: string }) {
   const [src, setSrc] = useState<{ key: string; value: string } | null>(null);
   const key = `${url}#${page.pdfPage}`;
   useEffect(() => {

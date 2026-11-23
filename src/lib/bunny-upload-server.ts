@@ -68,6 +68,9 @@ function configuration() {
   return { libraryId, apiKey };
 }
 
+/** Library id and management key (server only). Used by the class-recording pipeline. */
+export function bunnyLibrary() { return configuration(); }
+
 export function createResumeToken(userId: string, libraryId: string, videoId: string, scope: UploadScope, apiKey: string, now = Math.floor(Date.now() / 1000)) {
   const payload = Buffer.from(JSON.stringify({ userId, libraryId, videoId, ...scope, expires: now + RESUME_TTL })).toString('base64url');
   const mac = createHmac('sha256', apiKey).update(RESUME_SCOPE + payload).digest('base64url');
