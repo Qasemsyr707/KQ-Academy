@@ -65,7 +65,7 @@ export default async function CourseDetailsPage({ params }: { params: Promise<{ 
     if (!access.canView) notFound();
     const isEnrolled = access.isEnrolled;
     // A secondary entry: if it cannot be determined, the course page still renders without it.
-    const links = course ? await courseLearningLinks(course, viewer, isEnrolled).catch(() => ({ recordings: false })) : { recordings: false };
+    const links = course ? await courseLearningLinks(course, viewer, isEnrolled).catch(() => ({ recordings: false, ai: false })) : { recordings: false, ai: false };
 
     // Fallback demo data
     const displayCourse = course || {

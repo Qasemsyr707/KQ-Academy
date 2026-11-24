@@ -195,7 +195,7 @@ export function ClassAttendanceReport({ liveId }: { liveId: string }) {
             <h1>تقرير الحضور: {data.liveClass.title}</h1>
             <p className={s.muted}>{data.liveClass.courseTitle} · بدأت {when(data.liveClass.startedAt)} · المدة الفعلية {dur(data.durationSec)} · {data.liveClass.status === 'live' ? 'مباشر الآن (النتائج مؤقتة)' : data.finalized ? 'نتائج معتمدة' : 'منتهية'} · التوقيت حسب جهازك ({zone()})</p>
           </div>
-          <div className={s.toolbar}><span className={s.muted}>الحضور:</span><ExportButtons type="class" id={liveId} /><span className={s.muted}>التفاعل:</span><ExportButtons type="activity" id={liveId} /><span className={s.muted}>المجموعات:</span><ExportButtons type="groups" id={liveId} /></div>
+          <div className={s.toolbar}><Link className={s.btn} href={`/instructor/live/${encodeURIComponent(liveId)}/ai`}>استوديو الذكاء الاصطناعي</Link><span className={s.muted}>الحضور:</span><ExportButtons type="class" id={liveId} /><span className={s.muted}>التفاعل:</span><ExportButtons type="activity" id={liveId} /><span className={s.muted}>المجموعات:</span><ExportButtons type="groups" id={liveId} /></div>
         </header>
         {error && <p className={s.error}>{error}</p>}
         <section className={s.stats} aria-label="ملخص">

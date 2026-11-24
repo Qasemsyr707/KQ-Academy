@@ -8,9 +8,13 @@ import { managesCourse, type CourseViewer } from '@/lib/course-access';
  */
 export async function courseLearningLinks(course: { id: string; instructorId: string }, viewer: CourseViewer | null | undefined, isEnrolled: boolean) {
   const manager = !!viewer && await managesCourse(course, viewer);
-  if (!manager && !isEnrolled) return { recordings: false };
+  if (!manager && !isEnrolled) return { recordings: false, ai: false };
   const recordings = await prisma.liveRecording.count({
     where: { courseId: course.id, ...(manager ? {} : { visibility: 'course', status: { in: ['PROCESSING', 'READY', 'FAILED'] } }) },
   });
-  return { recordings: recordings > 0 };
+  // The AI assistant appears only when something was actually published for a lecture the viewer can watch.
+  const watchable = { liveClass: { recordings: { some: { status: 'READY', ...(manager ? {} : { visibility: 'course' }) } } } };
+  const published = recordings > 0 ? (await prisma.lectureTranscript.count({ where: { courseId: course.id, publishedAt: { not: null }, ...watchable } }))
+    + (await prisma.lectureSummary.count({ where: { courseId: course.id, publishedAt: { not: null }, stale: false, status: 'APPROVED', ...watchable } })) : 0;
+  return { recordings: recordings > 0, ai: published > 0 };
 }

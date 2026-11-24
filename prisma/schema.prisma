@@ -61,6 +61,7 @@ model User {
   notifications         Notification[]
   lessonProgress        LessonProgress[]
   liveAttendance        LiveAttendanceSession[]
+  aiConversations       LectureAIConversation[]
 }
 
 // Snapshot IDs deliberately have no FK: deleting an account must not erase audit history.
@@ -125,22 +126,23 @@ model Course {
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 
-  instructorId   String
-  instructor     User                  @relation("InstructorCourses", fields: [instructorId], references: [id])
-  enrollments    Enrollment[]
-  chapters       Chapter[]
-  payments       Payment[]
-  reviews        Review[]
-  certificates   Certificate[]
-  shorts         Short[]
-  coupons        Coupon[]
-  questions      CourseQuestion[]
-  careerPaths    CareerPathCourse[]
-  bundles        BundleCourse[]
-  attachments    Attachment[]
-  liveClasses    LiveClass[]
-  changeRequests CourseChangeRequest[]
-  finalExams     Quiz[]                @relation("CourseFinalExam")
+  instructorId    String
+  instructor      User                    @relation("InstructorCourses", fields: [instructorId], references: [id])
+  enrollments     Enrollment[]
+  chapters        Chapter[]
+  payments        Payment[]
+  reviews         Review[]
+  certificates    Certificate[]
+  shorts          Short[]
+  coupons         Coupon[]
+  questions       CourseQuestion[]
+  careerPaths     CareerPathCourse[]
+  bundles         BundleCourse[]
+  attachments     Attachment[]
+  liveClasses     LiveClass[]
+  changeRequests  CourseChangeRequest[]
+  finalExams      Quiz[]                  @relation("CourseFinalExam")
+  aiConversations LectureAIConversation[]
 
   @@index([categoryId])
 }
@@ -578,6 +580,14 @@ model LiveClass {
   recordings       LiveRecording[]
   attendance       LiveAttendanceSession[]
   attendanceEvents LiveAttendanceEvent[]
+  aiJobs           LectureAIJob[]
+  transcripts      LectureTranscript[]
+  aiSummaries      LectureSummary[]
+  aiChapters       LectureChapter[]
+  aiChunks         LectureKnowledgeChunk[]
+  aiQuestions      LectureAIQuestion[]
+  aiFlashcards     LectureFlashcard[]
+  aiEvents         LectureAIEvent[]
 
   @@index([instructorId, status])
   @@index([courseId, status])
@@ -1340,4 +1350,253 @@ model LiveAttendanceAdjustment {
   session LiveAttendanceSession @relation(fields: [liveClassId, userId], references: [liveClassId, userId], onDelete: Cascade)
 
   @@index([liveClassId, userId, createdAt])
+}
+
+// KQ Classroom Pro — AI teaching assistant. Everything is tied to one class (LiveClass) and its recordings.
+// Generated content is a DRAFT until the instructor approves and publishes it; students only ever see
+// published, non-stale items of classes whose recording is visible to them. Deleting the class (or all of
+// its recordings, via the AI worker's retention) deletes every derived row.
+
+/// One unit of AI work. Idempotent on dedupeKey: the same request with the same input never runs (or costs) twice.
+model LectureAIJob {
+  id                String    @id @default(cuid())
+  liveClassId       String
+  courseId          String
+  kind              String // transcribe | summary | chapters | quiz | flashcards
+  status            String    @default("QUEUED") // QUEUED RUNNING RETRYABLE NEEDS_REVIEW FAILED DONE CANCELLED
+  dedupeKey         String    @unique
+  inputHash         String
+  transcriptVersion Int?
+  attempts          Int       @default(0)
+  nextAttemptAt     DateTime  @default(now())
+  lockedUntil       DateTime?
+  errorCode         String?
+  steps             Json      @default("[]") // [{ step, status, at }] — never transcript text
+  checkpoint        Json      @default("{}") // finished chunks of an interrupted transcription, so a retry never pays twice
+  provider          String?
+  model             String?
+  requestedBy       String
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  finishedAt        DateTime?
+
+  liveClass LiveClass @relation(fields: [liveClassId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextAttemptAt])
+  @@index([liveClassId, kind, createdAt])
+}
+
+/// One version of a class transcript. Versions are never overwritten: an edit creates a new version.
+model LectureTranscript {
+  id             String    @id @default(cuid())
+  liveClassId    String
+  courseId       String
+  version        Int
+  origin         String // ai | edited
+  basedOnVersion Int?
+  provider       String?
+  model          String?
+  experimental   Boolean   @default(false) // produced by a simulated provider
+  sources        Json // [{ recordingId, part, durationMs, offsetMs }]
+  sourceHash     String
+  durationMs     Int
+  complete       Boolean   @default(true)
+  publishedAt    DateTime?
+  publishedBy    String?
+  createdBy      String
+  createdAt      DateTime  @default(now())
+
+  liveClass LiveClass           @relation(fields: [liveClassId], references: [id], onDelete: Cascade)
+  segments  TranscriptSegment[]
+
+  @@unique([liveClassId, version])
+  @@index([liveClassId, sourceHash])
+}
+
+model TranscriptSegment {
+  id           String  @id @default(cuid())
+  transcriptId String
+  position     Int
+  startMs      Int
+  endMs        Int
+  text         String
+  speaker      String  @default("unknown") // never guessed
+  edited       Boolean @default(false)
+
+  transcript LectureTranscript @relation(fields: [transcriptId], references: [id], onDelete: Cascade)
+
+  @@unique([transcriptId, position])
+}
+
+/// Every claim carries refs (segment positions of transcriptVersion); unverifiable claims are dropped.
+model LectureSummary {
+  id                String    @id @default(cuid())
+  liveClassId       String
+  courseId          String
+  transcriptVersion Int
+  content           Json
+  complete          Boolean   @default(true)
+  status            String    @default("DRAFT") // DRAFT APPROVED REJECTED
+  stale             Boolean   @default(false) // the transcript changed after generation
+  experimental      Boolean   @default(false)
+  provider          String?
+  model             String?
+  reviewedBy        String?
+  publishedAt       DateTime?
+  createdAt         DateTime  @default(now())
+
+  liveClass LiveClass @relation(fields: [liveClassId], references: [id], onDelete: Cascade)
+
+  @@index([liveClassId, createdAt])
+}
+
+model LectureChapter {
+  id                String    @id @default(cuid())
+  liveClassId       String
+  transcriptVersion Int
+  startMs           Int
+  title             String
+  refs              Json      @default("[]")
+  origin            String // ai | instructor | board
+  status            String    @default("DRAFT")
+  stale             Boolean   @default(false)
+  publishedAt       DateTime?
+  createdAt         DateTime  @default(now())
+
+  liveClass LiveClass @relation(fields: [liveClassId], references: [id], onDelete: Cascade)
+
+  @@index([liveClassId, startMs])
+}
+
+/// Search index (PostgreSQL full text over Arabic-normalised text; the tsvector column is in the migration).
+model LectureKnowledgeChunk {
+  id           String @id @default(cuid())
+  liveClassId  String
+  courseId     String
+  transcriptId String
+  sourceType   String // transcript | board
+  segFrom      Int
+  segTo        Int
+  startMs      Int
+  endMs        Int
+  text         String
+  norm         String
+  // Searched with to_tsvector('simple', norm), backed by an expression GIN index created in the migration.
+
+  liveClass LiveClass @relation(fields: [liveClassId], references: [id], onDelete: Cascade)
+
+  @@index([courseId, liveClassId])
+  @@index([transcriptId])
+}
+
+model LectureAIQuestion {
+  id                String    @id @default(cuid())
+  liveClassId       String
+  courseId          String
+  transcriptVersion Int
+  kind              String // mcq | truefalse | short | applied
+  text              String
+  options           Json      @default("[]")
+  answer            Json // option index, or a model answer; never sent to a student before they answer
+  explanation       String
+  difficulty        String // easy | medium | hard
+  refs              Json
+  startMs           Int
+  status            String    @default("DRAFT")
+  stale             Boolean   @default(false)
+  experimental      Boolean   @default(false)
+  publishedAt       DateTime?
+  createdAt         DateTime  @default(now())
+
+  liveClass LiveClass @relation(fields: [liveClassId], references: [id], onDelete: Cascade)
+
+  @@index([liveClassId, status])
+}
+
+model LectureFlashcard {
+  id                String    @id @default(cuid())
+  liveClassId       String
+  courseId          String
+  transcriptVersion Int
+  front             String
+  back              String
+  refs              Json
+  startMs           Int
+  status            String    @default("DRAFT")
+  stale             Boolean   @default(false)
+  experimental      Boolean   @default(false)
+  publishedAt       DateTime?
+  createdAt         DateTime  @default(now())
+
+  liveClass LiveClass @relation(fields: [liveClassId], references: [id], onDelete: Cascade)
+
+  @@index([liveClassId, status])
+}
+
+/// A student's private "Ask your lecture" history (retention: AI_CONVERSATION_RETENTION_DAYS).
+model LectureAIConversation {
+  id        String   @id @default(cuid())
+  courseId  String
+  userId    String
+  title     String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user     User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  course   Course             @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  messages LectureAIMessage[]
+
+  @@index([userId, courseId, updatedAt])
+}
+
+model LectureAIMessage {
+  id             String   @id @default(cuid())
+  conversationId String
+  role           String // user | assistant
+  text           String
+  citations      Json     @default("[]")
+  grounded       Boolean  @default(false)
+  createdAt      DateTime @default(now())
+
+  conversation LectureAIConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+}
+
+/// Usage and cost only — never transcript, question or answer text.
+model AIUsageRecord {
+  id           String   @id @default(cuid())
+  courseId     String
+  liveClassId  String?
+  instructorId String?
+  userId       String?
+  kind         String // transcribe | summary | chapters | quiz | flashcards | ask
+  provider     String
+  model        String
+  experimental Boolean  @default(false)
+  audioSec     Int      @default(0)
+  inputTokens  Int      @default(0)
+  outputTokens Int      @default(0)
+  costUsd      Float? // null = price unknown (no configured pricing)
+  jobId        String?
+  ok           Boolean  @default(true)
+  createdAt    DateTime @default(now())
+
+  @@index([courseId, createdAt])
+  @@index([instructorId, createdAt])
+  @@index([userId, kind, createdAt])
+}
+
+/// Append-only audit of AI actions (analysis, publish, unpublish, delete, edits). Updates are refused.
+model LectureAIEvent {
+  id          String   @id @default(cuid())
+  liveClassId String
+  actorId     String
+  action      String
+  detail      Json?
+  createdAt   DateTime @default(now())
+
+  liveClass LiveClass @relation(fields: [liveClassId], references: [id], onDelete: Cascade)
+
+  @@index([liveClassId, createdAt])
 }

@@ -68,7 +68,7 @@ function reviewAge(createdAt: Review['createdAt']) {
   return formatDistanceToNow(date, { addSuffix: true, locale: ar });
 }
 
-export default function CourseDetailsClient({ course, isEnrolled, links = { recordings: false } }: { course: CourseDetails; isEnrolled: boolean; links?: { recordings: boolean } }) {
+export default function CourseDetailsClient({ course, isEnrolled, links = { recordings: false, ai: false } }: { course: CourseDetails; isEnrolled: boolean; links?: { recordings: boolean; ai?: boolean } }) {
   const chapters = course.chapters ?? [];
   const reviews = course.reviews ?? [];
   const [activeChapter, setActiveChapter] = useState<string | null>(chapters[0]?.id || null);
@@ -190,6 +190,11 @@ export default function CourseDetailsClient({ course, isEnrolled, links = { reco
                   {links.recordings && (
                     <Link href={`/courses/${course.id}/recordings`} className="btn btn-outline btn-lg">
                       تسجيلات الحصص
+                    </Link>
+                  )}
+                  {links.ai && (
+                    <Link href={`/courses/${course.id}/ai`} className="btn btn-outline btn-lg">
+                      المساعد الذكي
                     </Link>
                   )}
                 </div>

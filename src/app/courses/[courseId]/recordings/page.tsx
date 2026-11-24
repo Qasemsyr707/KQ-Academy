@@ -9,6 +9,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { ChevronLeft, ChevronRight, Clock, Loader2, PlayCircle, RotateCcw } from 'lucide-react';
+import { TranscriptViewer } from '@/components/ai/TranscriptViewer';
 
 type Item = { id: string; title: string; part: number; classDate: string; chapter: { title: string; order: number } | null;
   state: 'ready' | 'processing' | 'failed' | 'recording'; durationSec: number | null; thumbnail: string | null;
@@ -21,7 +22,9 @@ const STATE: Record<Item['state'], string> = { ready: 'جاهز', processing: '�
 
 export default function CourseRecordingsPage() {
   const { courseId } = useParams<{ courseId: string }>();
-  const [data, setData] = useState<{ course: { title: string }; recordings: Item[] } | null>(null);
+  const [data, setData] = useState<{ course: { title: string }; manager?: boolean; recordings: Item[] } | null>(null);
+  const [clock, setClock] = useState(0);
+  const deepLink = useRef(false);
   const [error, setError] = useState('');
   const [current, setCurrent] = useState<string | null>(null);
   const [playback, setPlayback] = useState<Playback | null>(null);
@@ -45,15 +48,26 @@ export default function CourseRecordingsPage() {
       body: JSON.stringify({ positionSec: Math.floor(p.at), durationSec: p.duration }), keepalive: true }).catch(() => undefined);
   }, []);
 
-  const open = useCallback(async (id: string) => {
+  const open = useCallback(async (id: string, at?: number) => {
     if (current) void save(current);
-    setCurrent(id); setPlayback(null); setPlayError('');
+    setCurrent(id); setPlayback(null); setPlayError(''); setClock(at ?? 0);
     const r = await fetch(`/api/recordings/${encodeURIComponent(id)}/playback`, { cache: 'no-store' });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { setPlayError(d.error || 'تعذّر تشغيل التسجيل'); return; }
+    // A reference from the transcript, search or "Ask your lecture" opens at that exact moment.
+    if (typeof at === 'number' && Number.isFinite(at) && at >= 0) d.startAt = Math.floor(at);
     position.current = { at: d.startAt, duration: d.durationSec, saved: d.startAt };
     setPlayback(d);
   }, [current, save]);
+
+  // ?r=<recordingId>&t=<seconds>: deep links from the AI learning center ("شاهد الشرح").
+  useEffect(() => {
+    if (!data || deepLink.current) return;
+    deepLink.current = true;
+    const q = new URLSearchParams(window.location.search);
+    const id = q.get('r');
+    if (id && data.recordings.some(x => x.id === id && x.state === 'ready')) { const t0 = setTimeout(() => void open(id, Number(q.get('t')) || 0), 0); return () => clearTimeout(t0); }
+  }, [data, open]);
 
   // Bunny's player speaks the player.js protocol: listen for time updates, save every ~15 s and on leave.
   useEffect(() => {
@@ -68,6 +82,8 @@ export default function CourseRecordingsPage() {
       }
       if (m?.event === 'timeupdate' && typeof m.value?.seconds === 'number') {
         position.current.at = m.value.seconds;
+        const whole = Math.floor(m.value.seconds);
+        setClock(c => (c === whole ? c : whole));
         if (typeof m.value.duration === 'number') position.current.duration = m.value.duration;
         if (position.current.at - position.current.saved >= 15) void save(id);
       }
@@ -82,6 +98,7 @@ export default function CourseRecordingsPage() {
   }, [playback, current, save, open]);
 
   const seek = (sec: number) => frame.current?.contentWindow?.postMessage(JSON.stringify({ context: 'player.js', version: '0.0.11', method: 'setCurrentTime', value: sec }), '*');
+  const seekTo = (recordingId: string, sec: number) => { if (recordingId === current) { seek(sec); setClock(sec); } else void open(recordingId, sec); };
 
   const list = data?.recordings ?? [];
   const index = list.findIndex(r => r.id === current);
@@ -92,6 +109,7 @@ export default function CourseRecordingsPage() {
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
         <Link href={`/courses/${courseId}`} style={{ color: 'var(--primary, #c9a45c)' }}>العودة إلى الكورس</Link>
         <h1 style={{ margin: 0, fontSize: '1.4rem' }}>تسجيلات الحصص{data ? ` — ${data.course.title}` : ''}</h1>
+        <Link href={`/courses/${courseId}/ai`} className="btn" style={{ marginInlineStart: 'auto' }}>المساعد الذكي</Link>
       </div>
       {error && <p role="alert" style={{ color: '#b91c1c' }}>{error}</p>}
       {!data && !error && <Loader2 className="kq-spin" aria-label="جاري التحميل" />}
@@ -116,6 +134,7 @@ export default function CourseRecordingsPage() {
               </div>
             </div>
           )}
+          {playback && current && <TranscriptViewer courseId={courseId} liveClassId={playback.liveClassId} recordingId={current} currentSec={clock} manager={!!data?.manager} onSeek={seekTo} />}
         </section>
       )}
       {data && !list.length && <p>لا توجد تسجيلات حصص في هذا الكورس بعد.</p>}
