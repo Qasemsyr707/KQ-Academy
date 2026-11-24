@@ -129,7 +129,7 @@ function summaryData(s: Summary, now: number) {
   return {
     firstJoinAt: s.firstJoinAt === null ? null : new Date(s.firstJoinAt), lastLeaveAt: s.lastLeaveAt === null ? null : new Date(s.lastLeaveAt),
     connected: s.connected, totalSec: s.totalSec, mainSec: s.mainSec, breakoutSec: s.breakoutSec, bridgedSec: s.bridgedSec,
-    estimatedSec: s.estimatedSec, disconnects: s.disconnects, reconnects: s.reconnects, rooms: s.rooms as Prisma.InputJsonValue, computedAt: new Date(now),
+    estimatedSec: s.estimatedSec, unknownSec: s.unknownSec, disconnects: s.disconnects, reconnects: s.reconnects, rooms: s.rooms as Prisma.InputJsonValue, computedAt: new Date(now),
   };
 }
 
@@ -229,9 +229,9 @@ export async function finalize(liveClassId: string, actorId: string, force: bool
   return rows.length;
 }
 
-export function summaryOf(r: { firstJoinAt: Date | null; lastLeaveAt: Date | null; connected: boolean; totalSec: number; mainSec: number; breakoutSec: number; bridgedSec: number; estimatedSec: number; disconnects: number; reconnects: number; rooms: unknown }): Summary {
+export function summaryOf(r: { firstJoinAt: Date | null; lastLeaveAt: Date | null; connected: boolean; totalSec: number; mainSec: number; breakoutSec: number; bridgedSec: number; estimatedSec: number; unknownSec?: number; disconnects: number; reconnects: number; rooms: unknown }): Summary {
   return { firstJoinAt: r.firstJoinAt?.getTime() ?? null, lastLeaveAt: r.lastLeaveAt?.getTime() ?? null, connected: r.connected, totalSec: r.totalSec, mainSec: r.mainSec,
-    breakoutSec: r.breakoutSec, bridgedSec: r.bridgedSec, estimatedSec: r.estimatedSec, disconnects: r.disconnects, reconnects: r.reconnects,
+    breakoutSec: r.breakoutSec, bridgedSec: r.bridgedSec, estimatedSec: r.estimatedSec, unknownSec: r.unknownSec ?? 0, disconnects: r.disconnects, reconnects: r.reconnects,
     rooms: Array.isArray(r.rooms) ? r.rooms as Summary['rooms'] : [] };
 }
 
@@ -328,7 +328,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number) {
 export type Row = {
   userId: string; name: string; status: AttendanceStatus; provisional: boolean; corrected: boolean; percent: number;
   firstJoinAt: string | null; lastLeaveAt: string | null; connected: boolean; totalSec: number; mainSec: number; breakoutSec: number;
-  bridgedSec: number; estimatedSec: number; disconnects: number; reconnects: number; rooms: { scope: string; name: string; sec: number }[];
+  bridgedSec: number; estimatedSec: number; unknownSec: number; disconnects: number; reconnects: number; rooms: { scope: string; name: string; sec: number }[];
   polls: number; quizzes: { title: string; score: number | null; total: number | null }[]; questions: number; qaVotes: number; help: number;
 };
 
@@ -382,7 +382,7 @@ async function classRows(c: { id: string; courseId: string; startedAt: Date | nu
       userId, name: users.get(userId) ?? 'طالب', ...eff,
       firstJoinAt: summary.firstJoinAt ? new Date(summary.firstJoinAt).toISOString() : null, lastLeaveAt: summary.lastLeaveAt ? new Date(summary.lastLeaveAt).toISOString() : null,
       connected: summary.connected, totalSec: summary.totalSec, mainSec: summary.mainSec, breakoutSec: summary.breakoutSec, bridgedSec: summary.bridgedSec,
-      estimatedSec: summary.estimatedSec, disconnects: summary.disconnects, reconnects: summary.reconnects,
+      estimatedSec: summary.estimatedSec, unknownSec: summary.unknownSec, disconnects: summary.disconnects, reconnects: summary.reconnects,
       rooms: summary.rooms.map(r => ({ ...r, name: r.scope === 'main' ? 'الفصل الرئيسي' : roomName.get(r.scope) ?? 'مجموعة' })),
       polls: act.votes.get(userId) ?? 0, quizzes: [...(act.quiz.get(userId)?.values() ?? [])], questions: act.questions.get(userId) ?? 0,
       qaVotes: act.qaVotes.get(userId) ?? 0, help: act.help.get(userId) ?? 0,

@@ -9,7 +9,9 @@
 
 export type AttendanceKind = 'join' | 'leave' | 'abort' | 'room_finished' | 'class_ended' | 'seen' | 'missing';
 export type AttendanceFact = { kind: AttendanceKind; scope: string; sid?: string | null; at: number };
-export type Interval = { scope: string; start: number; end: number | null; endReason: string | null; certainty: 'confirmed' | 'estimated' };
+export type Interval = { scope: string; start: number; end: number | null; endReason: string | null; certainty: Certainty };
+/** confirmed: proven by join/leave; estimated: proven only by reconciliation; unknown: no proof either way. */
+export type Certainty = 'confirmed' | 'estimated' | 'unknown';
 
 export const STATUSES = ['present', 'late', 'partial', 'absent', 'left_early', 'needs_review'] as const;
 export type AttendanceStatus = (typeof STATUSES)[number];
@@ -34,20 +36,31 @@ const ORDER: Record<AttendanceKind, number> = { missing: 0, leave: 1, abort: 1, 
  * - a duplicate join (same sid, already open) is ignored, so redelivered webhooks change nothing;
  * - leave/abort close only the interval of the same sid, so a late "left" from an old window cannot end
  *   the new one; a leave with nothing open is ignored;
- * - room_finished / class_ended close what is open in that room / everywhere;
  * - reconciliation: "seen" proves presence at that instant (opens an ESTIMATED interval from there if the
- *   join was lost), "missing" closes an open interval at the last proven instant — the unknown remainder
- *   is never counted.
+ *   join was lost);
+ * - only leave / abort / a replacing join prove when a connection ended. room_finished, class_ended and
+ *   reconciliation's "missing" close an interval WITHOUT proof: presence is kept up to the last proven
+ *   instant (the join or the last "seen") and the rest becomes an UNKNOWN interval — never attendance.
+ *   The class ending is not evidence that the student stayed until the end.
  */
 export function buildIntervals(facts: AttendanceFact[]): Interval[] {
   const sorted = [...facts].sort((a, b) => a.at - b.at || ORDER[a.kind] - ORDER[b.kind]);
   const open = new Map<string, Interval & { sid: string | null; evidence: number }>();
   const done: Interval[] = [];
-  const close = (scope: string, at: number, reason: string, certainty?: 'estimated') => {
+  const close = (scope: string, at: number, reason: string) => {
     const cur = open.get(scope);
     if (!cur) return;
     open.delete(scope);
-    done.push({ scope, start: cur.start, end: Math.max(cur.start, at), endReason: reason, certainty: certainty ?? cur.certainty });
+    done.push({ scope, start: cur.start, end: Math.max(cur.start, at), endReason: reason, certainty: cur.certainty });
+  };
+  /** Closes without proof of the end: proven part up to the last evidence, the remainder unknown. */
+  const closeUnproven = (scope: string, at: number, reason: string) => {
+    const cur = open.get(scope);
+    if (!cur) return;
+    open.delete(scope);
+    const proven = Math.max(cur.start, Math.min(cur.evidence, at));
+    if (proven > cur.start) done.push({ scope, start: cur.start, end: proven, endReason: 'last_proof', certainty: cur.certainty });
+    if (at > proven) done.push({ scope, start: proven, end: at, endReason: reason, certainty: 'unknown' });
   };
   let ended = false;
   for (const f of sorted) {
@@ -62,16 +75,16 @@ export function buildIntervals(facts: AttendanceFact[]): Interval[] {
       case 'leave': case 'abort':
         if (cur && (!f.sid || !cur.sid || cur.sid === f.sid)) close(f.scope, f.at, f.kind);
         break;
-      case 'room_finished': close(f.scope, f.at, 'room_finished'); break;
+      case 'room_finished': closeUnproven(f.scope, f.at, 'room_finished'); break;
       case 'seen':
         if (cur) cur.evidence = Math.max(cur.evidence, f.at);
         else open.set(f.scope, { scope: f.scope, start: f.at, end: null, endReason: null, certainty: 'estimated', sid: f.sid ?? null, evidence: f.at });
         break;
       case 'missing':
-        if (cur) close(f.scope, cur.evidence, 'missing', 'estimated');
+        closeUnproven(f.scope, f.at, 'missing');
         break;
       case 'class_ended':
-        for (const scope of [...open.keys()]) close(scope, f.at, 'class_ended');
+        for (const scope of [...open.keys()]) closeUnproven(scope, f.at, 'class_ended');
         ended = true;
         break;
     }
@@ -99,7 +112,7 @@ const total = (segs: Seg[]) => segs.reduce((s, x) => s + (x.end - x.start), 0);
 export type Window = { start: number | null; end: number | null };
 export type Summary = {
   firstJoinAt: number | null; lastLeaveAt: number | null; connected: boolean;
-  totalSec: number; mainSec: number; breakoutSec: number; bridgedSec: number; estimatedSec: number;
+  totalSec: number; mainSec: number; breakoutSec: number; bridgedSec: number; estimatedSec: number; unknownSec: number;
   disconnects: number; reconnects: number; rooms: { scope: string; sec: number }[];
 };
 
@@ -113,6 +126,9 @@ export function summarize(intervals: Interval[], window: Window, graceSec: numbe
   const lo = window.start ?? -Infinity;
   const hi = window.end ?? now;
   const clip = (iv: Interval) => ({ start: Math.max(iv.start, lo), end: Math.min(iv.end ?? hi, hi), scope: iv.scope });
+  // Unknown time is reported separately and is never attendance.
+  const unknownIv = intervals.filter(i => i.certainty === 'unknown');
+  intervals = intervals.filter(i => i.certainty !== 'unknown');
   const all = intervals.map(clip);
   const segs = union(all);
   let bridged = 0; let disconnects = 0; let reconnects = 0;
@@ -129,15 +145,17 @@ export function summarize(intervals: Interval[], window: Window, graceSec: numbe
   const byScope = new Map<string, number>();
   for (const scope of new Set(intervals.map(i => i.scope))) byScope.set(scope, total(union(all.filter(r => r.scope === scope))));
   const connected = window.end === null && intervals.some(i => i.end === null);
+  // The last PROVEN leave or proof of presence; an unproven end is never shown as an exit time.
   const ends = intervals.map(i => i.end).filter((e): e is number => e !== null);
   const sec = (ms: number) => Math.round(ms / 1000);
+  const unknown = Math.max(0, total(union([...all, ...unknownIv.map(clip)])) - sum);
   return {
     firstJoinAt: intervals.length ? Math.min(...intervals.map(i => i.start)) : null,
     lastLeaveAt: connected || !ends.length ? null : Math.max(...ends),
     connected,
     totalSec: sec(sum + bridged), mainSec: sec(byScope.get('main') ?? 0),
     breakoutSec: sec(total(union(all.filter(r => r.scope !== 'main')))), bridgedSec: sec(bridged),
-    estimatedSec: sec(Math.max(0, sum - confirmed)), disconnects, reconnects,
+    estimatedSec: sec(Math.max(0, sum - confirmed)), unknownSec: sec(unknown), disconnects, reconnects,
     rooms: [...byScope].map(([scope, ms]) => ({ scope, sec: sec(ms) })),
   };
 }
@@ -159,15 +177,16 @@ function decide(attended: number, s: Pick<Summary, 'firstJoinAt' | 'lastLeaveAt'
 }
 
 /**
- * Status under a policy. When estimated time (reconciliation without a confirmed join/leave) is what
- * decides the outcome, the result is "needs_review" instead of a guess.
+ * Status under a policy. When estimated time (reconciliation only) or unknown time (an end that was never
+ * proven) could change the outcome, the result is "needs_review" instead of a guess.
  */
 export function classify(s: Summary, p: Policy, window: Window, now: number): { status: AttendanceStatus; percent: number } {
   const d = durationSec(window, now);
   const percent = d > 0 ? Math.min(100, Math.round((s.totalSec / d) * 1000) / 10) : 0;
   const withAll = decide(s.totalSec, s, p, window, now);
   const confirmedOnly = decide(s.totalSec - s.estimatedSec, s, p, window, now);
-  return { status: withAll === confirmedOnly ? withAll : 'needs_review', percent };
+  const ifStayed = decide(s.totalSec + (s.unknownSec ?? 0), s, p, window, now);
+  return { status: withAll === confirmedOnly && withAll === ifStayed ? withAll : 'needs_review', percent };
 }
 
 /** Validates an instructor's policy input; null fields mean "not used". */

@@ -1290,6 +1290,7 @@ model LiveAttendanceSession {
   breakoutSec    Int       @default(0)
   bridgedSec     Int       @default(0)
   estimatedSec   Int       @default(0)
+  unknownSec     Int       @default(0) // connection whose end was never proven: not attendance
   disconnects    Int       @default(0)
   reconnects     Int       @default(0)
   rooms          Json      @default("[]")

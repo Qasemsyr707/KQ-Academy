@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import CourseCover from '@/components/ui/CourseCover';
 import { motion } from 'framer-motion';
-import { BookOpen, Trophy, Clock, Bell, Flame, TrendingUp, PlayCircle, Bot, Video, Headphones, Wallet, Settings, LayoutDashboard, ChevronLeft, ArrowRight, ShieldCheck, CheckCircle2 } from 'lucide-react';
+import { BookOpen, Trophy, Clock, Bell, Flame, TrendingUp, PlayCircle, Bot, Video, Headphones, Wallet, Settings, LayoutDashboard, ChevronLeft, ArrowRight, ShieldCheck, CheckCircle2, CalendarCheck } from 'lucide-react';
 import { useSession } from 'next-auth/react';
 import { useState } from 'react';
 import { formatDate, formatNumber } from '@/lib/format';
@@ -154,6 +154,7 @@ export default function DashboardClient({ enrollments, points }: { enrollments: 
                   { href: '/dashboard/wallet', icon: Wallet, color: '#eab308', title: 'محفظتي' },
                   { href: '/features/ai-tutor', icon: Bot, color: '#3b82f6', title: 'المساعد الذكي' },
                   { href: '/live', icon: Video, color: '#f43f5e', title: 'بث مباشر' },
+                  { href: '/dashboard/attendance', icon: CalendarCheck, color: '#c9a45c', title: 'حضوري ومشاركتي' },
                   { href: '/features/study-rooms', icon: Headphones, color: '#a855f7', title: 'غرف الدراسة' },
                   { href: '/courses', icon: BookOpen, color: '#22c55e', title: 'تصفح الكورسات' },
                   { href: '/affiliate', icon: TrendingUp, color: '#c9a45c', title: 'برنامج الإحالة' }

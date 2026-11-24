@@ -31,9 +31,9 @@ export async function buildTable(actor: Actor, type: string, id: string, userId:
       head: ['الطالب', 'استطلاعات', 'اختبارات', 'النتائج', 'أسئلة', 'تصويت Q&A', 'طلبات مساعدة'],
       rows: r.rows.map(x => [x.name, x.polls, x.quizzes.length, x.quizzes.map(q => `${q.title}: ${q.score ?? '-'}/${q.total ?? '-'}`).join(' | '), x.questions, x.qaVotes, x.help]) };
     return { title: `تقرير حضور: ${r.liveClass.title}`, subtitle: sub,
-      head: ['الطالب', 'الحالة', 'النسبة %', 'أول دخول', 'آخر خروج', 'مدة الحضور', 'الفصل', 'المجموعات', 'انقطاع', 'تقديري'],
+      head: ['الطالب', 'الحالة', 'النسبة %', 'أول دخول', 'آخر خروج', 'مدة الحضور', 'الفصل', 'المجموعات', 'انقطاع', 'تقديري', 'غير مثبت'],
       rows: r.rows.map(x => [x.name, `${label(x.status)}${x.provisional ? ' (مؤقت)' : ''}${x.corrected ? ' (معدّل)' : ''}`, x.percent, at(x.firstJoinAt), x.connected ? 'متصل' : at(x.lastLeaveAt),
-        formatDuration(x.totalSec), formatDuration(x.mainSec), formatDuration(x.breakoutSec), x.disconnects, x.estimatedSec ? formatDuration(x.estimatedSec) : '']) };
+        formatDuration(x.totalSec), formatDuration(x.mainSec), formatDuration(x.breakoutSec), x.disconnects, x.estimatedSec ? formatDuration(x.estimatedSec) : '', x.unknownSec ? formatDuration(x.unknownSec) : '']) };
   }
   if (type === 'groups') {
     const r = await classAttendance(actor, id); // host check + title

@@ -14,7 +14,7 @@ export const STATUS_LABEL: Record<string, string> = {
   present: 'حاضر', late: 'متأخر', partial: 'حضور جزئي', absent: 'غائب', left_early: 'خرج مبكراً', needs_review: 'يحتاج مراجعة',
 };
 const END_REASON: Record<string, string> = {
-  leave: 'خروج', abort: 'انقطاع مفاجئ', replaced: 'اتصال جديد (نافذة أخرى أو إعادة اتصال)', room_finished: 'إغلاق الغرفة', class_ended: 'انتهاء الحصة', missing: 'لم يظهر في المطابقة',
+  last_proof: 'آخر إثبات للحضور', leave: 'خروج', abort: 'انقطاع مفاجئ', replaced: 'اتصال جديد (نافذة أخرى أو إعادة اتصال)', room_finished: 'إغلاق الغرفة', class_ended: 'انتهاء الحصة', missing: 'لم يظهر في المطابقة',
 };
 const zone = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; } };
 export const dur = (sec: number) => { const h = Math.floor(sec / 3600); const m = Math.floor((sec % 3600) / 60); return h ? `${h} س ${m} د` : `${m} د ${sec % 60} ث`; };
@@ -50,7 +50,7 @@ async function post(url: string, body: object) {
 
 type Row = {
   userId: string; name: string; status: string; provisional: boolean; corrected: boolean; percent: number; firstJoinAt: string | null; lastLeaveAt: string | null;
-  connected: boolean; totalSec: number; mainSec: number; breakoutSec: number; bridgedSec: number; estimatedSec: number; disconnects: number; reconnects: number;
+  connected: boolean; totalSec: number; mainSec: number; breakoutSec: number; bridgedSec: number; estimatedSec: number; unknownSec: number; disconnects: number; reconnects: number;
   rooms: { scope: string; name: string; sec: number }[]; polls: number; quizzes: { title: string; score: number | null; total: number | null }[]; questions: number; qaVotes: number; help: number;
 };
 type Policy = { minPercent: number | null; absentBelowPercent: number | null; lateAfterSec: number | null; earlyLeaveSec: number | null; graceSec: number; source?: string };
@@ -145,10 +145,10 @@ function StudentDetails({ liveId, row, onChanged }: { liveId: string; row: Row; 
         <h3>تفاصيل الاتصال</h3>
         {error && <p className={s.error}>{error}</p>}
         <ul className={s.list}>
-          {data?.intervals.map((i, n) => <li key={n}><span>{i.room}: {when(i.joinedAt)} ← {i.leftAt ? when(i.leftAt) : 'متصل'}</span><span className={s.note}>{i.endReason ? END_REASON[i.endReason] ?? i.endReason : ''}{i.certainty === 'estimated' ? ' · تقديري' : ''}</span></li>)}
+          {data?.intervals.map((i, n) => <li key={n}><span>{i.room}: {when(i.joinedAt)} ← {i.leftAt ? when(i.leftAt) : 'متصل'}</span><span className={s.note}>{i.endReason ? END_REASON[i.endReason] ?? i.endReason : ''}{i.certainty === 'estimated' ? ' · تقديري' : i.certainty === 'unknown' ? ' · غير مثبت — غير محتسب' : ''}</span></li>)}
           {data && !data.intervals.length && <li>لا يوجد اتصال مسجّل.</li>}
         </ul>
-        <p className={s.note}>انقطاع: {row.disconnects} · إعادة اتصال: {row.reconnects} · مهلة محتسبة: {dur(row.bridgedSec)}{row.estimatedSec ? ` · وقت تقديري: ${dur(row.estimatedSec)}` : ''}</p>
+        <p className={s.note}>انقطاع: {row.disconnects} · إعادة اتصال: {row.reconnects} · مهلة محتسبة: {dur(row.bridgedSec)}{row.estimatedSec ? ` · وقت تقديري: ${dur(row.estimatedSec)}` : ''}{row.unknownSec ? ` · نهاية غير مثبتة: ${dur(row.unknownSec)} (غير محتسبة)` : ''}</p>
       </div>
       <div>
         <h3>تصحيح الحالة</h3>
@@ -227,7 +227,7 @@ export function ClassAttendanceReport({ liveId }: { liveId: string }) {
                     <td>{dur(r.totalSec)}<div className={s.note}>الفصل {dur(r.mainSec)} · المجموعات {dur(r.breakoutSec)}</div></td>
                     <td>{r.connected ? 'متصل الآن' : when(r.lastLeaveAt)}</td>
                     <td className={s.note}>استطلاعات {r.polls} · أسئلة {r.questions} · مساعدة {r.help}{r.quizzes.map(z => <div key={z.title}>{z.title}: {z.score ?? '—'}/{z.total ?? '—'}</div>)}</td>
-                    <td>{r.disconnects} انقطاع{r.estimatedSec ? <div className={s.note}>يتضمن وقتاً تقديرياً</div> : null}</td>
+                    <td>{r.disconnects} انقطاع{r.estimatedSec ? <div className={s.note}>يتضمن وقتاً تقديرياً</div> : null}{r.unknownSec ? <div className={s.note}>نهاية غير مثبتة: {dur(r.unknownSec)}</div> : null}</td>
                     <td><button type="button" className={s.btn} aria-expanded={open === r.userId} onClick={() => setOpen(open === r.userId ? null : r.userId)}>تفاصيل</button></td>
                   </tr>,
                   open === r.userId && <tr key={`${r.userId}-d`}><td colSpan={9} className={s.details}><StudentDetails liveId={liveId} row={r} onChanged={() => void reload()} /></td></tr>,
@@ -236,7 +236,7 @@ export function ClassAttendanceReport({ liveId }: { liveId: string }) {
               </tbody>
             </table>
           </div>
-          <p className={s.note}>الحضور = مجموع فترات الاتصال الفعلية غير المتداخلة. الانتقال بين الغرف لا يُحتسب مرتين. «تقديري» = وقت أثبتته المطابقة الدورية دون حدث دخول/خروج مؤكد.</p>
+          <p className={s.note}>الحضور = مجموع فترات الاتصال الفعلية غير المتداخلة. الانتقال بين الغرف لا يُحتسب مرتين. «تقديري» = وقت أثبتته المطابقة الدورية دون حدث دخول/خروج مؤكد. «غير مثبت» = اتصال لم يصل حدث خروجه؛ لا يُحتسب حضوراً ويجعل الحالة «يحتاج مراجعة» إن كان قد يغيّر النتيجة.</p>
         </section>
 
         <div className={s.grid2}>

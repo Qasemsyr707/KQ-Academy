@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const http = require('node:http');
 const { randomUUID } = require('node:crypto');
-const { testDatabaseUrl, createTestPrisma } = require('./helpers/security-postgres.cjs');
+const { testDatabaseUrl, createIsolatedSchema } = require('./helpers/security-postgres.cjs');
 const { loadTs } = require('./load-ts.cjs');
 
 const skip = !testDatabaseUrl() && 'Requires the isolated PostgreSQL test database';
@@ -20,7 +20,9 @@ function listen(handler) {
 const ns = date => BigInt(date.getTime()) * 1_000_000n;
 
 test('recording engine, pipeline and replay', { skip, timeout: 240000 }, async t => {
-  const prisma = createTestPrisma();
+  // A private schema: platform-wide jobs here (reconciliation, workers) never touch other test files' rows.
+  const isolated = await createIsolatedSchema('rec');
+  const prisma = isolated.prisma;
   const p = `rec_${randomUUID().slice(0, 8)}`;
   const ids = { teacher: `${p}_t`, other: `${p}_o`, s1: `${p}_s1`, outsider: `${p}_x` };
   const courseId = `${p}_c`;
@@ -103,7 +105,7 @@ test('recording engine, pipeline and replay', { skip, timeout: 240000 }, async t
       await prisma.enrollment.deleteMany({ where: { courseId } });
       await prisma.course.deleteMany({ where: { id: { in: [courseId, otherCourse] } } });
       await prisma.user.deleteMany({ where: { id: { in: Object.values(ids) } } });
-    } finally { await prisma.$disconnect(); }
+    } finally { await isolated.drop(); }
   });
   await prisma.user.createMany({ data: [
     { id: ids.teacher, email: `${ids.teacher}@example.invalid`, name: 'T', role: 'INSTRUCTOR', password: 'not-used' },

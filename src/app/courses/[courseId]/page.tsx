@@ -6,6 +6,7 @@ import { protectCourseLessonSources } from '@/lib/lesson-links';
 import { getBunnyPlaybackUrl } from '@/lib/bunny-playback';
 import { serializeJsonLd } from '@/lib/safe-json-ld';
 import { getCourseAccess, getCourseViewer } from '@/lib/course-access';
+import { courseLearningLinks } from '@/lib/course-learning-links';
 import { publicCourseDetailsSelect } from '@/lib/public-course';
 import { isPubliclyOffered } from '@/lib/catalogue-visibility';
 
@@ -63,6 +64,8 @@ export default async function CourseDetailsPage({ params }: { params: Promise<{ 
     const access = course ? await getCourseAccess(course, viewer) : { canView: true, isEnrolled: false };
     if (!access.canView) notFound();
     const isEnrolled = access.isEnrolled;
+    // A secondary entry: if it cannot be determined, the course page still renders without it.
+    const links = course ? await courseLearningLinks(course, viewer, isEnrolled).catch(() => ({ recordings: false })) : { recordings: false };
 
     // Fallback demo data
     const displayCourse = course || {
@@ -137,7 +140,7 @@ export default async function CourseDetailsPage({ params }: { params: Promise<{ 
           type="application/ld+json"
           dangerouslySetInnerHTML={{ __html: serializeJsonLd(courseSchema) }}
         />
-        <CourseDetailsClient course={playerCourse} isEnrolled={isEnrolled} />
+        <CourseDetailsClient course={playerCourse} isEnrolled={isEnrolled} links={links} />
       </>
     );
   } catch (error) {

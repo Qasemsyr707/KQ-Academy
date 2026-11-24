@@ -7,7 +7,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { randomUUID } = require('node:crypto');
-const { testDatabaseUrl, createTestPrisma } = require('./helpers/security-postgres.cjs');
+const { testDatabaseUrl, createIsolatedSchema } = require('./helpers/security-postgres.cjs');
 const { loadTs } = require('./load-ts.cjs');
 
 const skip = !testDatabaseUrl() && 'Requires the isolated PostgreSQL test database';
@@ -15,9 +15,11 @@ const sdk = require('livekit-server-sdk');
 const CROWD = 100;
 
 test('attendance engine', { skip, timeout: 300000 }, async t => {
-  const prisma = createTestPrisma();
+  // A private schema: platform-wide jobs here (reconciliation, workers) never touch other test files' rows.
+  const isolated = await createIsolatedSchema('att');
+  const prisma = isolated.prisma;
   const p = `att_${randomUUID().slice(0, 8)}`;
-  const roles = { teacher: 'INSTRUCTOR', other: 'INSTRUCTOR', s1: 'STUDENT', s2: 'STUDENT', s3: 'STUDENT', s4: 'STUDENT', s5: 'STUDENT', aide: 'STUDENT', outsider: 'STUDENT' };
+  const roles = { teacher: 'INSTRUCTOR', other: 'INSTRUCTOR', s1: 'STUDENT', s2: 'STUDENT', s3: 'STUDENT', s4: 'STUDENT', s5: 'STUDENT', s6: 'STUDENT', aide: 'STUDENT', outsider: 'STUDENT' };
   for (let i = 0; i < CROWD; i++) roles[`c${i}`] = 'STUDENT';
   const ids = Object.fromEntries(Object.keys(roles).map(k => [k, `${p}_${k}`]));
   const courseId = `${p}_course`;
@@ -45,12 +47,12 @@ test('attendance engine', { skip, timeout: 300000 }, async t => {
       await prisma.enrollment.deleteMany({ where: { courseId: { in: [courseId, otherCourse] } } });
       await prisma.course.deleteMany({ where: { id: { in: [courseId, otherCourse] } } });
       await prisma.user.deleteMany({ where: { id: { in: Object.values(ids) } } });
-    } finally { await prisma.$disconnect(); }
+    } finally { await isolated.drop(); }
   });
   await prisma.user.createMany({ data: Object.entries(roles).map(([k, role]) => ({ id: ids[k], email: `${ids[k]}@example.invalid`, name: `Synthetic ${k}`, password: 'not-used', role })) });
   await prisma.course.create({ data: { id: courseId, title: 'كورس الحضور', category: 'test', instructorId: ids.teacher, status: 'PUBLISHED' } });
   await prisma.course.create({ data: { id: otherCourse, title: 'كورس آخر', category: 'test', instructorId: ids.other, status: 'PUBLISHED' } });
-  const students = ['s1', 's2', 's3', 's4', 's5', ...Array.from({ length: CROWD }, (_, i) => `c${i}`)];
+  const students = ['s1', 's2', 's3', 's4', 's5', 's6', ...Array.from({ length: CROWD }, (_, i) => `c${i}`)];
   await prisma.enrollment.createMany({ data: [...students, 'aide'].map(k => ({ userId: ids[k], courseId })) });
   const T0 = Math.floor((Date.now() - 3600_000) / 1000) * 1000; // started an hour ago; LiveKit times are whole seconds
   const at = minutes => Math.floor((T0 + minutes * 60_000) / 1000); // LiveKit createdAt is in seconds
@@ -144,8 +146,10 @@ test('attendance engine', { skip, timeout: 300000 }, async t => {
     const s4 = await summaryOf('s4');
     assert.equal(s4.connected, false);
     const last = await prisma.liveAttendanceInterval.findFirst({ where: { liveClassId: liveId, userId: ids.s4 }, orderBy: { joinedAt: 'desc' } });
-    assert.deepEqual([last.endReason, last.certainty], ['missing', 'estimated']);
-    assert.equal(last.leftAt.getTime(), at(10) * 1000, 'closed at the last proven instant (its join), not "now"');
+    // Nothing after its join (minute 10) was ever proven: that time is UNKNOWN, not attendance.
+    assert.deepEqual([last.endReason, last.certainty, last.joinedAt.getTime()], ['missing', 'unknown', at(10) * 1000]);
+    assert.equal(s4.totalSec, 600, 'only the proven first window (0–10) counts');
+    assert.ok(s4.unknownSec > 0);
     const open = await prisma.liveAttendanceInterval.findFirst({ where: { liveClassId: liveId, userId: ids.s1, leftAt: null } });
     assert.equal(open.certainty, 'estimated');
     // The same tick again changes nothing (keys are per interval / per 5-minute bucket).
@@ -180,7 +184,7 @@ test('attendance engine', { skip, timeout: 300000 }, async t => {
     const rows = await prisma.liveAttendanceSession.findMany({ where: { liveClassId: liveId, userId: { in: Array.from({ length: CROWD }, (_, i) => ids[`c${i}`]) } } });
     assert.equal(rows.length, CROWD);
     for (const r of rows) {
-      const i = Number(r.userId.split('_c')[1]);
+      const i = Number(/_c(\d+)$/.exec(r.userId)[1]);
       assert.equal(r.totalSec, ((50 - (i % 4)) - (3 + (i % 7))) * 60, r.userId);
     }
     t.diagnostic(`${CROWD * 2} webhooks in ${Date.now() - started} ms`);
@@ -192,7 +196,9 @@ test('attendance engine', { skip, timeout: 300000 }, async t => {
     await assert.rejects(att.setPolicy(host, { liveClassId: liveId }, { minPercent: 500 }), e => e.status === 400);
     await att.setPolicy(host, { courseId }, { minPercent: 75, lateAfterSec: 300, graceSec: 20 });
     await att.setPolicy(host, { liveClassId: liveId }, { minPercent: 25, lateAfterSec: 240, graceSec: 20 }); // the class's own wins
-    // Abrupt end: s1 (estimated, open), s4… all closed at the end time.
+    // Lost leave AND the scheduler stopped for the whole class: s6 joined at minute 0, nothing else arrives.
+    await hook('participant_joined', main, 's6', 0);
+    // Abrupt end: s1 (estimated, open), s6 … all closed at the end time.
     const end = new Date(T0 + 60 * 60_000);
     await prisma.liveClass.update({ where: { id: liveId }, data: { status: 'ended', endedAt: end } });
     await att.closeClassAttendance(liveId, ids.teacher);
@@ -203,6 +209,12 @@ test('attendance engine', { skip, timeout: 300000 }, async t => {
     assert.equal(rows[ids.s1].finalStatus, 'partial'); // 10 confirmed minutes of 60 < 25 % … unless estimated time decides
     assert.ok(rows[ids.s1].finalPolicy.minPercent === 25 && rows[ids.s1].finalPolicy.source === 'class');
     assert.equal(rows[ids.aide], undefined, 'assistants are not counted as students');
+    // The class end is not proof that s6 stayed: no attendance invented, no exit time invented, review.
+    assert.deepEqual([rows[ids.s6].totalSec, rows[ids.s6].unknownSec, rows[ids.s6].lastLeaveAt, rows[ids.s6].finalStatus], [0, 3600, null, 'needs_review']);
+    // The scheduler comes back later: reconciliation is idempotent and does not turn unknown into attendance.
+    await att.reconcileAttendance();
+    const s6 = await summaryOf('s6');
+    assert.deepEqual([s6.totalSec, s6.unknownSec, s6.finalStatus], [0, 3600, 'needs_review']);
     // Later policy changes do not rewrite history.
     await att.setPolicy(host, { liveClassId: liveId }, { minPercent: 99, graceSec: 20 });
     await att.closeClassAttendance(liveId, ids.teacher);

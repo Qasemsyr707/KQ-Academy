@@ -72,18 +72,34 @@ test('late webhook: a leave stored before its join still closes it; stray leaves
   assert.deepEqual(m.buildIntervals([f('leave', 'main', min(10))]), []);
 });
 
-test('network drop with lost leave: reconciliation closes at the last proven instant (estimated), never invents time', () => {
+test('network drop with lost leave: presence counts up to the last proof; the rest is unknown, never invented', () => {
   const iv = m.buildIntervals([f('join', 'main', min(0)), f('seen', 'main', min(5)), f('seen', 'main', min(10)), f('missing', 'main', min(15))]);
-  assert.deepEqual(iv.map(i => [i.end, i.endReason, i.certainty]), [[min(10), 'missing', 'estimated']]);
+  assert.deepEqual(iv.map(i => [i.start, i.end, i.endReason, i.certainty]), [[min(0), min(10), 'last_proof', 'confirmed'], [min(10), min(15), 'missing', 'unknown']]);
+  const s = m.summarize(iv, { start: T0, end: min(60) }, 20, min(60));
+  assert.deepEqual([s.totalSec, s.unknownSec, s.lastLeaveAt], [600, 300, min(10)]);
   const lost = m.buildIntervals([f('seen', 'main', min(20)), f('seen', 'main', min(25)), f('missing', 'main', min(30))]);
-  assert.deepEqual(lost.map(i => [i.start, i.end, i.certainty]), [[min(20), min(25), 'estimated']], 'join lost: starts at first proof');
+  assert.deepEqual(lost.map(i => [i.start, i.end, i.certainty]), [[min(20), min(25), 'estimated'], [min(25), min(30), 'unknown']], 'join lost: starts at first proof');
+});
+
+test('lost leave and no scheduler: the class end is not proof of presence; unknown time can only lead to review', () => {
+  const w = { start: T0, end: min(60) };
+  const iv = m.buildIntervals([f('join', 'main', min(0)), f('class_ended', 'main', min(60))]);
+  assert.deepEqual(iv.map(i => [i.start, i.end, i.certainty]), [[min(0), min(60), 'unknown']]);
+  const s = m.summarize(iv, w, 20, min(60));
+  assert.deepEqual([s.totalSec, s.unknownSec, s.lastLeaveAt], [0, 3600, null], 'no attendance and no exit time invented');
+  assert.equal(m.classify(s, m.NO_POLICY, w, min(60)).status, 'needs_review');
+  assert.equal(m.classify(s, { ...m.NO_POLICY, minPercent: 75 }, w, min(60)).status, 'needs_review');
+  // Unknown time that cannot change the result does not force a review.
+  const proven = m.summarize(m.buildIntervals([f('join', 'main', min(0)), f('seen', 'main', min(55)), f('room_finished', 'main', min(58))]), w, 20, min(60));
+  assert.deepEqual([proven.totalSec, proven.unknownSec], [3300, 180]);
+  assert.equal(m.classify(proven, { ...m.NO_POLICY, minPercent: 75 }, w, min(60)).status, 'present');
 });
 
 test('abrupt class end closes everything at the end time; nothing after it counts', () => {
-  const iv = m.buildIntervals([f('join', 'main', min(0)), f('join', 'roomA', min(5), 'x'), f('class_ended', 'main', min(30)), f('join', 'main', min(31), 'late')]);
-  assert.ok(iv.every(i => i.end === min(30) && i.endReason === 'class_ended'));
+  const iv = m.buildIntervals([f('join', 'main', min(0)), f('seen', 'main', min(29)), f('join', 'roomA', min(5), 'x'), f('leave', 'roomA', min(12), 'x'), f('class_ended', 'main', min(30)), f('join', 'main', min(31), 'late')]);
+  assert.ok(iv.every(i => i.end <= min(30)), 'nothing after the end');
   const s = m.summarize(iv, { start: T0, end: min(30) }, 20, min(60));
-  assert.equal(s.totalSec, 30 * 60);
+  assert.deepEqual([s.totalSec, s.unknownSec], [29 * 60, 60], 'proven to minute 29; the last minute is unknown');
   assert.equal(s.connected, false);
 });
 

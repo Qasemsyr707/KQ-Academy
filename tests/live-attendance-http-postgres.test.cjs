@@ -134,6 +134,27 @@ test('HTTP/PostgreSQL: attendance routes', { skip, timeout: 240000 }, async t =>
     assert.equal(Buffer.from(await pdf.arrayBuffer()).subarray(0, 5).toString(), '%PDF-');
   });
 
+  await t.test('navigation: "حضوري ومشاركتي" link and page; recordings entry only for those allowed', async () => {
+    const login = await anon.request('/dashboard/attendance');
+    assert.ok([302, 307].includes(login.status) && /\/login/.test(login.headers.get('location') ?? ''), 'anonymous → login');
+    await status(c.s2.request('/dashboard/attendance'), 200, 'student page');
+    const dash = await (await status(c.s2.request('/dashboard'), 200, 'dashboard')).text();
+    assert.ok(dash.includes('href="/dashboard/attendance"') && dash.includes('حضوري ومشاركتي'), 'dashboard links to the attendance page');
+    // Recordings entry: hidden while there is no visible recording, shown to enrolled students when there is.
+    await prisma.course.update({ where: { id: courseId }, data: { status: 'PUBLISHED' } });
+    const before = await (await status(c.s2.request(`/courses/${courseId}`), 200, 'course page')).text();
+    assert.equal(before.includes(`/courses/${courseId}/recordings`), false, 'no recordings yet');
+    await prisma.liveRecording.create({ data: { liveClassId: liveId, courseId, instructorId: ids.teacher, requestKey: `${p}rk`, objectKey: `recordings/${liveId}/${p}/part-1.mp4`, status: 'READY', visibility: 'course' } });
+    const after = await (await status(c.s2.request(`/courses/${courseId}`), 200, 'course page')).text();
+    assert.ok(after.includes(`/courses/${courseId}/recordings`), 'enrolled student sees the entry');
+    const stranger = await (await status(c.outsider.request(`/courses/${courseId}`), 200, 'outsider course page')).text();
+    assert.equal(stranger.includes(`/courses/${courseId}/recordings`), false, 'not enrolled: no entry');
+    await status(c.outsider.request(`/api/courses/${courseId}/recordings`), 403, 'and the list itself is refused');
+    await prisma.liveRecording.updateMany({ where: { courseId }, data: { visibility: 'hidden' } });
+    const hidden = await (await status(c.s2.request(`/courses/${courseId}`), 200, 'course page')).text();
+    assert.equal(hidden.includes(`/courses/${courseId}/recordings`), false, 'hidden recordings: no entry for students');
+  });
+
   await t.test('the reconciliation endpoint refuses callers without the worker secret', async () => {
     await status(anon.request('/api/internal/attendance/run', { method: 'POST' }), [401, 503], 'no bearer');
     await status(anon.request('/api/internal/attendance/run', { method: 'POST', headers: { authorization: 'Bearer wrong' } }), [401, 503], 'wrong bearer');
