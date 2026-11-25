@@ -6,7 +6,7 @@ const { loadTs } = require('./load-ts.cjs');
 
 const TrackSource = { CAMERA: 1, MICROPHONE: 2, SCREEN_SHARE: 3, SCREEN_SHARE_AUDIO: 4 };
 
-function harness({ actor = { id: 'teacher-1', role: 'INSTRUCTOR' }, settings = {}, seats = {}, connected = ['s1', 's2'], livekit = true, deleteError = null, removeError = null, users = {} } = {}) {
+function harness({ actor = { id: 'teacher-1', role: 'INSTRUCTOR' }, settings = {}, seats = {}, connected = ['s1', 's2'], livekit = true, deleteError = null, removeError = null, users = {}, unenrolled = [] } = {}) {
   const calls = [];
   const db = {
     session: { id: 'c1', status: 'live', instructorId: 'teacher-1', locked: false, waitingRoom: false, chatEnabled: true, reactionsEnabled: true, screenShareAllowed: true,
@@ -49,7 +49,10 @@ function harness({ actor = { id: 'teacher-1', role: 'INSTRUCTOR' }, settings = {
         findMany: async ({ where }) => (where.id?.in ?? []).map(one).filter(u => match(u, where)),
       };
     })(),
-    enrollment: { findUnique: async () => ({ id: 'e' }) },
+    enrollment: {
+      findUnique: async ({ where }) => (unenrolled.includes(where.userId_courseId?.userId) ? null : { id: 'e' }),
+      findMany: async ({ where }) => (where.userId?.in ?? []).filter(u => !unenrolled.includes(u)).map(userId => ({ userId })),
+    },
     liveClassAuditLog: { create: async ({ data }) => { db.audit.push(data); return data; }, findMany: async () => [] },
   };
   if (livekit) { process.env.LIVEKIT_API_KEY = 'k'; process.env.LIVEKIT_API_SECRET = 's'; process.env.NEXT_PUBLIC_LIVEKIT_URL = 'wss://lk.example.invalid'; }
@@ -261,4 +264,14 @@ test('a banned account is removed even with an admitted seat (join webhook and s
   assert.deepEqual(h.db.audit.at(-1).detail, { seat: 'banned' });
   assert.equal(await h.lib.enforceJoin('live_c1', 's1'), false, 'admitted, not banned: stays');
   assert.deepEqual(await h.lib.sweepClass('c1', true), ['s9'], 'the sweep removes only the banned account');
+});
+
+test('a student whose enrollment was removed is refused on join and swept out; assistants and system participants are not', async () => {
+  const h = harness({ unenrolled: ['s2', 'aide'], seats: { aide: { status: 'admitted', role: 'assistant' } }, connected: ['s1', 's2', 'aide'] });
+  assert.equal(await h.lib.enforceJoin('live_c1', 's2'), true, 'unenrolled student refused');
+  assert.deepEqual(h.db.audit.at(-1).detail, { seat: 'unenrolled' });
+  assert.equal(await h.lib.enforceJoin('live_c1', 'aide'), false, 'assistant seat does not need an enrollment');
+  assert.equal(await h.lib.enforceJoin('live_c1', 'EG_recorder', 2), false, 'egress participant never removed');
+  assert.equal(await h.lib.enforceJoin('live_c1', 'EG_recorder', 'EGRESS'), false);
+  assert.deepEqual(await h.lib.sweepClass('c1', true), ['s2'], 'only the unenrolled student is swept');
 });

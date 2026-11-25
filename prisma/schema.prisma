@@ -1600,3 +1600,24 @@ model LectureAIEvent {
 
   @@index([liveClassId, createdAt])
 }
+
+/// A pending or finished removal of one user from one LiveKit room after their access was revoked (ban,
+/// enrollment removed, account deleted). Stored BEFORE the LiveKit call, so a LiveKit outage never loses it:
+/// the worker retries until LiveKit confirms (or the room no longer exists). No FK to User: the record must
+/// survive the deletion of the account it concerns.
+model LiveAccessRevocation {
+  id            String    @id @default(cuid())
+  userId        String
+  liveClassId   String
+  livekitRoom   String
+  reason        String // banned | unenrolled | deleted
+  status        String    @default("pending") // pending | done
+  attempts      Int       @default(0)
+  nextAttemptAt DateTime  @default(now())
+  lastError     String?
+  createdAt     DateTime  @default(now())
+  doneAt        DateTime?
+
+  @@index([status, nextAttemptAt])
+  @@index([userId, livekitRoom, status])
+}

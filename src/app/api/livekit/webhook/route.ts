@@ -34,8 +34,8 @@ export async function POST(req: Request) {
     let removed = false;
     if (event.event === 'participant_joined') {
       // "live_" rooms are classes, "bo_" rooms are breakout groups; each has its own admission rule.
-      if (event.room?.name?.startsWith('bo_')) removed = await enforceBreakoutJoin(event.room.name, event.participant?.identity);
-      else removed = await enforceJoin(event.room?.name, event.participant?.identity);
+      if (event.room?.name?.startsWith('bo_')) removed = await enforceBreakoutJoin(event.room.name, event.participant?.identity, event.participant?.kind);
+      else removed = await enforceJoin(event.room?.name, event.participant?.identity, event.participant?.kind);
     }
     if (!removed && ['participant_joined', 'participant_left', 'participant_connection_aborted', 'room_finished'].includes(event.event)) {
       await attendanceFromWebhook(event as unknown as Parameters<typeof attendanceFromWebhook>[0]);

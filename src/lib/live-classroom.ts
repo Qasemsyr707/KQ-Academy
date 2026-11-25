@@ -89,6 +89,12 @@ export async function publishRoomSettings(id: string, settings: ClassroomSetting
   catch { /* the room may not exist yet; the token route sends settings on join */ }
 }
 
+/**
+ * LiveKit's own participants (recording egress, ingress, agents, SIP) are never seat-checked or removed:
+ * removing the egress participant would cut the class recording. Only real people (STANDARD) are.
+ */
+export const isSystemParticipant = (kind: unknown) => kind !== undefined && kind !== null && kind !== 0 && kind !== 'STANDARD';
+
 async function connectedIdentities(svc: RoomServiceClient, id: string) {
   try { return await svc.listParticipants(roomName(id)); } catch { return []; }
 }
@@ -121,17 +127,24 @@ async function seatlessAllowed(identity: string, session: { instructorId: string
  * sweep or webhook retry instead of being reported as done.
  */
 async function enforceSeats(svc: RoomServiceClient, id: string,
-  connected: { identity: string }[], seats?: { userId: string; status: string }[]) {
+  everyone: { identity: string; kind?: unknown }[], seats?: { userId: string; status: string }[]) {
+  const connected = everyone.filter(p => !isSystemParticipant(p.kind));
   if (!connected.length) return [];
   const identities = connected.map(p => p.identity);
-  const list = seats ?? await prisma.liveClassParticipant.findMany({
-    where: { liveClassId: id, userId: { in: identities } }, select: { userId: true, status: true },
+  const list: { userId: string; status: string; role?: string }[] = seats ?? await prisma.liveClassParticipant.findMany({
+    where: { liveClassId: id, userId: { in: identities } }, select: { userId: true, status: true, role: true },
   });
   const byUser = new Map(list.map(s => [s.userId, s.status]));
   const session = await prisma.liveClass.findUnique({ where: { id }, select: SESSION_SELECT });
-  // Banned accounts are removed even with an admitted seat: a ban must end live access, not only new tokens.
+  // An admitted seat is not enough: a banned account, or a student no longer enrolled in the course, loses
+  // live access too (the ban or the enrollment change may come after the seat was granted).
   const admitted = list.filter(s => s.status === 'admitted').map(s => s.userId);
   const banned = new Set(admitted.length ? (await prisma.user.findMany({ where: { id: { in: admitted }, isBanned: true }, select: { id: true } })).map(u => u.id) : []);
+  const students = list.filter(s => s.status === 'admitted' && (s.role ?? 'student') === 'student').map(s => s.userId);
+  if (session && students.length) {
+    const enrolled = new Set((await prisma.enrollment.findMany({ where: { courseId: session.course.id, userId: { in: students } }, select: { userId: true } })).map(e => e.userId));
+    for (const s of students) if (!enrolled.has(s)) banned.add(s);
+  }
   const removed: string[] = [];
   for (const identity of new Set(identities)) {
     const status = byUser.get(identity);
@@ -170,8 +183,8 @@ export async function sweepClass(id: string, force = false) {
  * LiveKit webhook: a participant joined a class room. Removes them at once unless their seat is admitted
  * or they are a verified host. A failed removal THROWS, so the webhook answers 5xx and LiveKit retries.
  */
-export async function enforceJoin(room: string | undefined, identity: string | undefined) {
-  if (!room?.startsWith('live_') || !identity) return false;
+export async function enforceJoin(room: string | undefined, identity: string | undefined, kind?: unknown) {
+  if (!room?.startsWith('live_') || !identity || isSystemParticipant(kind)) return false;
   const id = room.slice(5);
   if (!ID.test(id)) return false;
   const svc = roomService();
@@ -182,13 +195,15 @@ export async function enforceJoin(room: string | undefined, identity: string | u
   else if (!ID.test(identity)) reason = 'bad-identity';
   else {
     const seat = await prisma.liveClassParticipant.findUnique({
-      where: { liveClassId_userId: { liveClassId: id, userId: identity } }, select: { status: true },
+      where: { liveClassId_userId: { liveClassId: id, userId: identity } }, select: { status: true, role: true },
     });
-    // An admitted seat is not enough once the account is banned (the ban may come after the seat).
+    // An admitted seat is not enough once the account is banned or (for a student) no longer enrolled.
     const banned = seat?.status === 'admitted' && !!(await prisma.user.findFirst({ where: { id: identity, isBanned: true }, select: { id: true } }));
-    if (seat?.status === 'admitted' && !banned) return false;
+    const unenrolled = seat?.status === 'admitted' && !banned && (seat.role ?? 'student') === 'student'
+      && !(await prisma.enrollment.findUnique({ where: { userId_courseId: { userId: identity, courseId: session.course.id } }, select: { id: true } }));
+    if (seat?.status === 'admitted' && !banned && !unenrolled) return false;
     if (!seat && await seatlessAllowed(identity, session)) return false;
-    reason = banned ? 'banned' : seat?.status ?? 'none';
+    reason = banned ? 'banned' : unenrolled ? 'unenrolled' : seat?.status ?? 'none';
   }
   await kick(svc, room, identity);
   if (session) await audit(id, 'system', 'enforceRemoval', ID.test(identity) ? identity : null, { seat: reason }).catch(() => undefined);

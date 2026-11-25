@@ -1,7 +1,7 @@
 import { DataPacket_Kind } from 'livekit-server-sdk';
 import type { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/db';
-import { ClassroomError, classroomAccess, roomName, roomService } from '@/lib/live-classroom';
+import { ClassroomError, classroomAccess, roomName, roomService, isSystemParticipant } from '@/lib/live-classroom';
 import { consume } from '@/lib/rate-limit';
 
 /**
@@ -593,8 +593,8 @@ export async function breakoutTokenAccess(actor: Actor, liveId: string, visitRoo
 }
 
 /** Join webhook for "bo_" rooms: anyone who may not be there now is removed (throws on failure → retry). */
-export async function enforceBreakoutJoin(livekitRoom: string | undefined, identity: string | undefined) {
-  if (!livekitRoom?.startsWith('bo_') || !identity) return false;
+export async function enforceBreakoutJoin(livekitRoom: string | undefined, identity: string | undefined, kind?: unknown) {
+  if (!livekitRoom?.startsWith('bo_') || !identity || isSystemParticipant(kind)) return false;
   const room = await prisma.breakoutRoom.findUnique({ where: { livekitRoom }, select: { id: true, status: true, liveClassId: true, sessionId: true, session: { select: { status: true, assistantCanManage: true } } } });
   let allowed = false;
   if (room && room.status === 'OPEN' && room.session.status === 'ACTIVE' && ID.test(identity)) {
@@ -605,7 +605,10 @@ export async function enforceBreakoutJoin(livekitRoom: string | undefined, ident
       else {
         const seat = await prisma.liveClassParticipant.findUnique({ where: { liveClassId_userId: { liveClassId: room.liveClassId, userId: identity } }, select: { status: true } });
         const a = await prisma.breakoutAssignment.findUnique({ where: { sessionId_userId: { sessionId: room.sessionId, userId: identity } } });
-        allowed = seat?.status === 'admitted' && a?.roomId === room.id && !a.returnedAt;
+        // Enrollment is re-checked here too: a student whose enrollment was removed loses the group as well.
+        const courseId = (await prisma.liveClass.findUnique({ where: { id: room.liveClassId }, select: { courseId: true } }))?.courseId;
+        const enrolled = !!courseId && !!(await prisma.enrollment.findUnique({ where: { userId_courseId: { userId: identity, courseId } }, select: { id: true } }));
+        allowed = seat?.status === 'admitted' && enrolled && a?.roomId === room.id && !a.returnedAt;
       }
     }
   }

@@ -4,6 +4,7 @@ import { RecordingStorageError, deleteRecordingSource, headRecording, openRecord
 import { reconcileStale } from '@/lib/live-recording';
 import { settleBreakouts } from '@/lib/live-breakout';
 import { reconcileAttendance } from '@/lib/live-attendance';
+import { runAccessJobs } from '@/lib/live-access-revocation';
 
 /**
  * Recording processing job: private storage → Bunny Stream. Runs from the authenticated worker endpoint
@@ -167,8 +168,10 @@ export async function runRecordingJobs(limit = 3) {
   // Attendance runs on every tick even when the recording work failed (Bunny/storage), and after it, so it
   // never delays a recording lease. It also has its own endpoint: /api/internal/attendance/run.
   const attendance = await reconcileAttendance().catch(() => null);
+  // Revoked live access (ban / enrollment removed): pending removals retried, rooms swept.
+  const access = await runAccessJobs().catch(() => null);
   if (failure) throw failure;
-  return { ...recording!, attendance };
+  return { ...recording!, attendance, access };
 }
 
 async function recordingTick(limit: number) {

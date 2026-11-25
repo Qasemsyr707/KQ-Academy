@@ -1,4 +1,5 @@
 import { hasPermission } from '@/lib/permission-check';
+import { revokeLiveAccess } from '@/lib/live-access-revocation';
 import type { Permission } from '@/lib/permissions';
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
@@ -135,7 +136,13 @@ export async function PUT(req: Request, props: { params: Promise<{ id: string }>
       return { user, fields: Object.keys(data) };
     });
     if (result.fields.length) console.info('[admin-users] updated', { target: id, by: actor.id, role: actor.role, fields: result.fields });
-    return NextResponse.json({ message: 'تم تحديث بيانات المستخدم بنجاح', user: result.user }, { status: 200 });
+    // A ban ends live access now, not only future logins: removal from every live room (class + groups).
+    // LiveKit failures stay pending (retried by the worker) and are reported as such, never as done.
+    const liveAccess = result.fields.includes('isBanned') && result.user.isBanned ? await revokeLiveAccess(id, 'banned').catch(() => ({ rooms: -1, removed: 0, pending: -1 })) : undefined;
+    const message = liveAccess && (liveAccess.pending !== 0)
+      ? 'تم حظر المستخدم. تعذّر إخراجه من بعض الحصص المباشرة الآن، وستُعاد المحاولة تلقائياً.'
+      : 'تم تحديث بيانات المستخدم بنجاح';
+    return NextResponse.json({ message, user: result.user, ...(liveAccess ? { liveAccess } : {}) }, { status: 200 });
   } catch (error) {
     return failure(error, 'حدث خطأ في الخادم', 'Update User API Error:');
   }
@@ -160,6 +167,8 @@ export async function DELETE(req: Request, props: { params: Promise<{ id: string
     if (courseCount > 0) {
       return NextResponse.json({ error: 'لا يمكن حذف حساب مدرب يمتلك كورسات. قم بنقل الكورسات أو حذفها أولاً.' }, { status: 400 });
     }
+    // Recorded (durably) before the account disappears, so the removal from live rooms survives the delete.
+    await revokeLiveAccess(params.id, 'deleted').catch(() => undefined);
 
     await prisma.$transaction(async (tx) => {
       // Re-check under a row lock: the role may have changed since the first read.
