@@ -41,11 +41,8 @@ type BoardRow = Prisma.LiveBoardGetPayload<{ select: typeof BOARD_SELECT }>;
 
 /** Who is asking: the host, an assistant, an admitted student — or nobody allowed to see this board. */
 export async function boardAccess(actor: Actor, id: string) {
-  const { session, power } = await classroomAccess(actor, id);
+  const { session, power, seat } = await classroomAccess(actor, id);
   if (power) return { session, power: power as Power };
-  const seat = await prisma.liveClassParticipant.findUnique({
-    where: { liveClassId_userId: { liveClassId: id, userId: actor.id } }, select: { status: true },
-  });
   if (seat?.status !== 'admitted') throw new ClassroomError(403, 'لا تملك صلاحية الوصول إلى سبورة هذه الحصة');
   // Seats are only created for enrolled students; re-check so an unenrolled account can never read content.
   const enrolled = await prisma.enrollment.findUnique({ where: { userId_courseId: { userId: actor.id, courseId: session.course.id } }, select: { id: true } });
@@ -87,7 +84,9 @@ async function ensureBoard(session: { id: string; course: { id: string } }, room
   const existing = await prisma.liveBoard.findUnique({ where: { scopeKey: key }, select: BOARD_SELECT });
   if (existing?.activePageId) return existing;
   return prisma.$transaction(async tx => {
-    await tx.liveBoard.upsert({ where: { scopeKey: key }, update: {}, create: { liveClassId: session.id, courseId: session.course.id, scopeKey: key, breakoutRoomId: roomId } });
+    // INSERT … ON CONFLICT DO NOTHING: many students opening a new class at the same moment all succeed.
+    // (Prisma's upsert is read-then-insert, so concurrent first loads collided on scopeKey and failed.)
+    await tx.liveBoard.createMany({ data: [{ liveClassId: session.id, courseId: session.course.id, scopeKey: key, breakoutRoomId: roomId }], skipDuplicates: true });
     const [row] = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "LiveBoard" WHERE "scopeKey" = ${key} FOR UPDATE`;
     const board = await tx.liveBoard.findUniqueOrThrow({ where: { id: row.id }, select: BOARD_SELECT });
     if (board.activePageId) return board;

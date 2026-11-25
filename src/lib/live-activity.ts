@@ -72,6 +72,24 @@ export async function notifyActivity(liveId: string, kind: 'poll' | 'quiz' | 'qa
   } catch { return false; }
 }
 
+const NOTIFY_GAP_MS = 1000;
+const notifyState = new Map<string, { last: number; trailing: ReturnType<typeof setTimeout> | null }>();
+/**
+ * Vote-driven notices (live poll totals, Q&A votes) are coalesced: at most one per second per class, the
+ * last one always delivered. Without this, 100 students voting within seconds made every client reload
+ * once per vote (~N² requests). Purely a fast path: clients poll anyway, so a lost notice only delays them.
+ */
+export function notifyActivitySoon(liveId: string, kind: 'poll' | 'qa') {
+  const key = `${liveId}:${kind}`;
+  const s = notifyState.get(key) ?? { last: 0, trailing: null };
+  notifyState.set(key, s);
+  if (notifyState.size > 2000) notifyState.delete(notifyState.keys().next().value as string);
+  const wait = s.last + NOTIFY_GAP_MS - Date.now();
+  if (wait <= 0) { s.last = Date.now(); return notifyActivity(liveId, kind); }
+  if (!s.trailing) s.trailing = setTimeout(() => { s.trailing = null; s.last = Date.now(); void notifyActivity(liveId, kind); }, wait);
+  return Promise.resolve(true);
+}
+
 // ================================================================ polls
 
 /** Closes polls whose timer ran out (server time). Called on every read and write. */
@@ -139,25 +157,37 @@ export async function pollAction(actor: Actor, liveId: string, body: unknown) {
         }
         const created = await tx.livePollVote.create({ data: { pollId: poll.id, userId: actor.id, choices, clientVoteId: vote } });
         return { choices: created.choices as number[], duplicate: false };
-      }).then(async result => { if (!result.duplicate && poll.showResults === 'live') await notifyActivity(liveId, 'poll'); return result; });
+      }).then(async result => { if (!result.duplicate && poll.showResults === 'live') await notifyActivitySoon(liveId, 'poll'); return result; });
     }
   }
   return fail(400, 'إجراء غير معروف');
 }
 
 async function pollsView(liveId: string, actorId: string, staff: boolean) {
-  const polls = await prisma.livePoll.findMany({ where: { liveClassId: liveId }, orderBy: { createdAt: 'desc' }, take: 15 });
+  const now = new Date();
+  // A poll past its closing time is shown closed even before housekeeping writes it (votes are refused at
+  // that instant by the vote transaction), so the reduced settle frequency never shows a stale "open".
+  const polls = (await prisma.livePoll.findMany({ where: { liveClassId: liveId }, orderBy: { createdAt: 'desc' }, take: 15 }))
+    .map(p => (p.status === 'open' && p.closesAt && p.closesAt <= now ? { ...p, status: 'closed' } : p));
   if (!polls.length) return [];
   const ids = polls.map(p => p.id);
-  const [votes, mine] = await Promise.all([
-    prisma.livePollVote.findMany({ where: { pollId: { in: ids } }, select: { pollId: true, choices: true } }),
+  const isVisible = (p: (typeof polls)[number]) => staff || p.showResults === 'live' || (p.showResults === 'after' && p.status === 'closed');
+  const shown = polls.filter(isVisible).map(p => p.id);
+  // Totals are counted by PostgreSQL (one row per poll × option) instead of shipping every vote of the
+  // class to every student on every poll; nothing is counted for polls whose results are hidden.
+  const [counts, voters, mine] = await Promise.all([
+    shown.length ? prisma.$queryRaw<{ pollId: string; choice: number; n: number }[]>`
+      SELECT v."pollId", c.value::int AS choice, count(*)::int AS n
+      FROM "LivePollVote" v, jsonb_array_elements_text(v."choices") AS c
+      WHERE v."pollId" = ANY(${shown}) GROUP BY v."pollId", c.value` : [],
+    shown.length ? prisma.livePollVote.groupBy({ by: ['pollId'], where: { pollId: { in: shown } }, _count: { _all: true } }) : [],
     prisma.livePollVote.findMany({ where: { pollId: { in: ids }, userId: actorId }, select: { pollId: true, choices: true } }),
   ]);
   return polls.map(p => {
     const options = p.options as string[];
-    const visible = staff || p.showResults === 'live' || (p.showResults === 'after' && p.status === 'closed');
-    const own = votes.filter(v => v.pollId === p.id);
-    const totals = options.map((_, i) => own.filter(v => (v.choices as number[]).includes(i)).length);
+    const visible = isVisible(p);
+    const totals = options.map((_, i) => counts.find(c => c.pollId === p.id && c.choice === i)?.n ?? 0);
+    const own = { length: voters.find(v => v.pollId === p.id)?._count._all ?? 0 };
     return {
       id: p.id, question: p.question, kind: p.kind, options, status: p.status, allowChange: p.allowChange, showResults: p.showResults,
       closesAt: p.closesAt, createdAt: p.createdAt,
@@ -393,7 +423,7 @@ export async function questionAction(actor: Actor, liveId: string, body: unknown
       if (q.userId === actor.id) fail(409, 'لا يمكنك التصويت لسؤالك');
       if (raw.action === 'vote') await prisma.liveQuestionVote.upsert({ where: { questionId_userId: { questionId: q.id, userId: actor.id } }, update: {}, create: { questionId: q.id, userId: actor.id } });
       else await prisma.liveQuestionVote.deleteMany({ where: { questionId: q.id, userId: actor.id } });
-      await notifyActivity(liveId, 'qa');
+      await notifyActivitySoon(liveId, 'qa');
       return { voted: raw.action === 'vote' };
     }
     case 'pin':
@@ -446,9 +476,24 @@ async function questionsView(liveId: string, actorId: string, staff: boolean) {
 // ================================================================ read
 
 /** Everything a participant needs to restore the activity panel after a refresh or reconnect. */
+const SETTLE_EVERY_MS = 1500;
+const lastSettle = new Map<string, number>();
+/**
+ * Closing expired polls/quizzes and auto-submitting overdue attempts is housekeeping for what is DISPLAYED:
+ * every vote and answer is checked against the server clock inside its own transaction, so nothing late is
+ * ever accepted. Reads therefore settle at most every 1.5 s per class instead of on every student's poll.
+ */
+async function settleSoon(liveId: string) {
+  const t = Date.now();
+  if (t - (lastSettle.get(liveId) ?? 0) < SETTLE_EVERY_MS) return;
+  lastSettle.set(liveId, t);
+  if (lastSettle.size > 2000) lastSettle.delete(lastSettle.keys().next().value as string);
+  await Promise.all([closeExpiredPolls(liveId), settleQuizzes(liveId)]);
+}
+
 export async function readActivity(actor: Actor, liveId: string) {
   const { power, staff, session } = await access(actor, liveId);
-  await Promise.all([closeExpiredPolls(liveId), settleQuizzes(liveId)]);
+  await settleSoon(liveId);
   const [polls, quizzes, questions] = await Promise.all([pollsView(liveId, actor.id, staff), quizzesView(liveId, actor.id, staff), questionsView(liveId, actor.id, staff)]);
   return { serverNow: new Date(), power, status: session.status, polls, quizzes, questions };
 }

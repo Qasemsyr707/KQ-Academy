@@ -66,7 +66,9 @@ export function useBreakoutMe(liveId: string, onMode?: (mode: 'main' | 'room', r
   const last = useRef<string>('main:');
   const onModeRef = useRef(onMode);
   useEffect(() => { onModeRef.current = onMode; }, [onMode]);
-  const load = useCallback(async () => {
+  const inflight = useRef<Promise<void> | null>(null);
+  const again = useRef(false);
+  const fetchOnce = useCallback(async () => {
     try {
       const sent = Date.now();
       const r = await fetch(`/api/live/${encodeURIComponent(liveId)}/breakout/me`, { cache: 'no-store' });
@@ -78,6 +80,15 @@ export function useBreakoutMe(liveId: string, onMode?: (mode: 'main' | 'room', r
       if (key !== last.current) { last.current = key; onModeRef.current?.(d.mode, d.room?.id ?? null); }
     } catch { /* keep the last known state */ }
   }, [liveId]);
+  /** Never two requests at once: a call during a request schedules exactly one more afterwards. */
+  const load = useCallback((): Promise<void> => {
+    if (inflight.current) { again.current = true; return inflight.current; }
+    const run = async () => { do { again.current = false; await fetchOnce(); } while (again.current); };
+    inflight.current = run().finally(() => { inflight.current = null; });
+    return inflight.current;
+  }, [fetchOnce]);
+  const pending = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (pending.current) clearTimeout(pending.current); }, []);
   useEffect(() => {
     const first = setTimeout(() => void load(), 0);
     const t = setInterval(() => void load(), 4000);
@@ -88,10 +99,17 @@ export function useBreakoutMe(liveId: string, onMode?: (mode: 'main' | 'room', r
   }, [load]);
   useEffect(() => {
     if (!room) return;
-    const onData = (_d: Uint8Array, p?: Participant, _k?: unknown, topic?: string) => { if (!p && topic === TOPIC) void load(); };
+    const onData = (d: Uint8Array, p?: Participant, _k?: unknown, topic?: string) => {
+      if (p || topic !== TOPIC) return;
+      // Chat notices are for the chat panel (it fetches messages itself); they never change "where am I".
+      try { if (JSON.parse(new TextDecoder().decode(d))?.t === 'chat') return; } catch { /* treat as a state notice */ }
+      // Moves must be fast but a burst of notices becomes one request, spread over a few hundred ms.
+      if (!pending.current) pending.current = setTimeout(() => { pending.current = null; void load(); }, 100 + Math.random() * 300);
+    };
+    const onReconnected = () => void load();
     room.on(RoomEvent.DataReceived, onData);
-    room.on(RoomEvent.Reconnected, load);
-    return () => { room.off(RoomEvent.DataReceived, onData); room.off(RoomEvent.Reconnected, load); };
+    room.on(RoomEvent.Reconnected, onReconnected);
+    return () => { room.off(RoomEvent.DataReceived, onData); room.off(RoomEvent.Reconnected, onReconnected); };
   }, [room, load]);
   return { me, offset, reload: load };
 }
@@ -293,6 +311,8 @@ export function BreakoutStudentRoom({ liveId, me, offset, choices, reload }: { l
 }
 
 /** Host / assistant visiting a group (a second connection; the main connection stays as described above). */
+const VISIT_OPTIONS = { adaptiveStream: true, dynacast: true } as const;
+
 export function BreakoutVisit({ liveId, roomId, offset, endsAt, closingAt, onLeave }: { liveId: string; roomId: string; offset: number; endsAt: string | null; closingAt: string | null; onLeave: () => void }) {
   const [token, setToken] = useState<Token | null>(null);
   const [error, setError] = useState('');
@@ -313,7 +333,8 @@ export function BreakoutVisit({ liveId, roomId, offset, endsAt, closingAt, onLea
     session: { id: '', status: 'ACTIVE', endsAt, closingAt, allowReturn: true, allowScreenShare: true } };
   return (
     // Visiting staff join with microphone and camera OFF; they decide when to speak.
-    <LiveKitRoom serverUrl={token.serverUrl} token={token.token} connect audio={false} video={false} onDisconnected={reason => { if (reason !== DisconnectReason.CLIENT_INITIATED) onLeave(); }}>
+    // Same media economy as every classroom connection: only visible videos are received, at the displayed size.
+    <LiveKitRoom serverUrl={token.serverUrl} token={token.token} connect options={VISIT_OPTIONS} audio={false} video={false} onDisconnected={reason => { if (reason !== DisconnectReason.CLIENT_INITIATED) onLeave(); }}>
       <GroupInside liveId={liveId} roomId={roomId} name={token.name} staff me={me} offset={offset} onLeave={onLeave} leaveLabel="العودة للفصل الرئيسي" />
     </LiveKitRoom>
   );

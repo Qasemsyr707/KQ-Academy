@@ -1,0 +1,392 @@
+{
+  "machine": {
+    "cpus": 8,
+    "cpuModel": "11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz",
+    "totalMemMB": 7975,
+    "freeMemMBAtStart": 652,
+    "node": "v24.22.2"
+  },
+  "startedAt": "2026-11-25T02:37:25.229Z",
+  "schema": "kqt_perf_13c0be22",
+  "scenario": {
+    "students": 100,
+    "polls": 5,
+    "votesPerPoll": 100,
+    "quizQuestions": 5,
+    "quizAttempts": 100,
+    "breakoutGroups": 4,
+    "boardOpsAtPollTest": 50
+  },
+  "studentPolls": [
+    {
+      "label": "GET /activity (student, 4 s poll)",
+      "n": 60,
+      "p50": 16.65,
+      "p95": 27.66,
+      "p99": 226.81,
+      "max": 226.81,
+      "sqlPerCall": 20,
+      "sqlMax": 20,
+      "responseBytes": 2358,
+      "errors": 0
+    },
+    {
+      "label": "GET /board?after=<latest> (student, 5 s poll, nothing new)",
+      "n": 60,
+      "p50": 9.92,
+      "p95": 13.8,
+      "p99": 14.38,
+      "max": 14.38,
+      "sqlPerCall": 9,
+      "sqlMax": 9,
+      "responseBytes": 340,
+      "errors": 0
+    },
+    {
+      "label": "GET /breakout/me (student, 4 s poll)",
+      "n": 60,
+      "p50": 23.1,
+      "p95": 41.26,
+      "p99": 47.67,
+      "max": 47.67,
+      "sqlPerCall": 16,
+      "sqlMax": 17,
+      "responseBytes": 2414,
+      "errors": 0
+    },
+    {
+      "label": "GET /recording (student, 6 s poll)",
+      "n": 60,
+      "p50": 5.54,
+      "p95": 8.88,
+      "p99": 10.53,
+      "max": 10.53,
+      "sqlPerCall": 5,
+      "sqlMax": 5,
+      "responseBytes": 258,
+      "errors": 0
+    },
+    {
+      "label": "GET /hand (student, 8 s poll)",
+      "n": 60,
+      "p50": 0.87,
+      "p95": 2.41,
+      "p99": 2.74,
+      "max": 2.74,
+      "sqlPerCall": 1,
+      "sqlMax": 1,
+      "responseBytes": 57,
+      "errors": 0
+    }
+  ],
+  "otherRequests": [
+    {
+      "label": "GET /board (full state, first load, 50 ops)",
+      "n": 60,
+      "p50": 7.25,
+      "p95": 10.12,
+      "p99": 12.99,
+      "max": 12.99,
+      "sqlPerCall": 8,
+      "sqlMax": 9,
+      "responseBytes": 13779,
+      "errors": 0
+    },
+    {
+      "label": "GET /classroom (host panel, 4 s poll, 100 seats)",
+      "n": 60,
+      "p50": 6.47,
+      "p95": 9.15,
+      "p99": 9.74,
+      "max": 9.74,
+      "sqlPerCall": 5,
+      "sqlMax": 5,
+      "responseBytes": 21528,
+      "errors": 0
+    },
+    {
+      "label": "GET /api/live/token (token, fake LiveKit)",
+      "n": 30,
+      "p50": 6.35,
+      "p95": 11.68,
+      "p99": 22.58,
+      "max": 22.58,
+      "sqlPerCall": 5,
+      "sqlMax": 5,
+      "responseBytes": 680,
+      "errors": 0
+    },
+    {
+      "label": "POST /board op (student cannot draw → host op)",
+      "n": 60,
+      "p50": 11.23,
+      "p95": 17.08,
+      "p99": 21.45,
+      "max": 21.45,
+      "sqlPerCall": 11,
+      "sqlMax": 13,
+      "responseBytes": 443,
+      "errors": 0
+    },
+    {
+      "label": "POST /quizzes answer (student, open quiz)",
+      "n": 60,
+      "p50": 15.84,
+      "p95": 22.32,
+      "p99": 34.85,
+      "max": 34.85,
+      "sqlPerCall": 16,
+      "sqlMax": 16,
+      "responseBytes": 27,
+      "errors": 0
+    }
+  ],
+  "attendance": [
+    {
+      "label": "GET /attendance (class report, 100 students)",
+      "n": 15,
+      "p50": 30.21,
+      "p95": 232.38,
+      "p99": 232.38,
+      "max": 232.38,
+      "sqlPerCall": 27,
+      "sqlMax": 27,
+      "responseBytes": 60111,
+      "errors": 0
+    },
+    {
+      "label": "GET /courses/:id/attendance (10 classes × 100 students)",
+      "n": 5,
+      "p50": 130.03,
+      "p95": 152.04,
+      "p99": 152.04,
+      "max": 152.04,
+      "sqlPerCall": 122,
+      "sqlMax": 122,
+      "responseBytes": 16195,
+      "errors": 0
+    }
+  ],
+  "concurrency": [
+    {
+      "students": 25,
+      "rounds": 3,
+      "requests": 375,
+      "throughputPerSec": 318.8,
+      "n": 375,
+      "p50": 80.94,
+      "p95": 158.42,
+      "p99": 172.74,
+      "max": 175.98,
+      "errors": 0,
+      "sqlPerRequest": 9.2,
+      "mem": {
+        "rssMB": 247.1,
+        "heapUsedMB": 92
+      }
+    },
+    {
+      "students": 50,
+      "rounds": 3,
+      "requests": 750,
+      "throughputPerSec": 330.4,
+      "n": 750,
+      "p50": 151.88,
+      "p95": 289.38,
+      "p99": 317.45,
+      "max": 328.03,
+      "errors": 0,
+      "sqlPerRequest": 9.2,
+      "mem": {
+        "rssMB": 250,
+        "heapUsedMB": 69.1
+      }
+    },
+    {
+      "students": 100,
+      "rounds": 3,
+      "requests": 1500,
+      "throughputPerSec": 342.1,
+      "n": 1500,
+      "p50": 313.77,
+      "p95": 543.26,
+      "p99": 580.12,
+      "max": 594.16,
+      "errors": 0,
+      "sqlPerRequest": 9.2,
+      "mem": {
+        "rssMB": 267,
+        "heapUsedMB": 55.9
+      }
+    }
+  ],
+  "board": [
+    {
+      "ops": 100,
+      "fullLoad": {
+        "label": "board full state @100 ops",
+        "n": 5,
+        "p50": 10.71,
+        "p95": 13.33,
+        "p99": 13.33,
+        "max": 13.33,
+        "sqlPerCall": 8,
+        "sqlMax": 8,
+        "responseBytes": 30417,
+        "errors": 0
+      },
+      "submit": {
+        "label": "board submit op @100 ops",
+        "n": 20,
+        "p50": 13.3,
+        "p95": 18.62,
+        "p99": 23.5,
+        "max": 23.5,
+        "sqlPerCall": 11,
+        "sqlMax": 11,
+        "responseBytes": 443,
+        "errors": 0
+      },
+      "snapshots": 1,
+      "memBefore": {
+        "rssMB": 267,
+        "heapUsedMB": 56
+      },
+      "memAfter": {
+        "rssMB": 267,
+        "heapUsedMB": 64
+      }
+    },
+    {
+      "ops": 1000,
+      "fullLoad": {
+        "label": "board full state @1000 ops",
+        "n": 5,
+        "p50": 9.74,
+        "p95": 15.19,
+        "p99": 15.19,
+        "max": 15.19,
+        "sqlPerCall": 8,
+        "sqlMax": 8,
+        "responseBytes": 277891,
+        "errors": 0
+      },
+      "submit": {
+        "label": "board submit op @1000 ops",
+        "n": 20,
+        "p50": 13.97,
+        "p95": 21.28,
+        "p99": 42.16,
+        "max": 42.16,
+        "sqlPerCall": 11,
+        "sqlMax": 12,
+        "responseBytes": 449,
+        "errors": 0
+      },
+      "snapshots": 10,
+      "memBefore": {
+        "rssMB": 293.2,
+        "heapUsedMB": 65.9
+      },
+      "memAfter": {
+        "rssMB": 298.4,
+        "heapUsedMB": 110.7
+      }
+    },
+    {
+      "ops": 5000,
+      "fullLoad": {
+        "label": "board full state @5000 ops",
+        "n": 5,
+        "p50": 22.35,
+        "p95": 28.1,
+        "p99": 28.1,
+        "max": 28.1,
+        "sqlPerCall": 8,
+        "sqlMax": 8,
+        "responseBytes": 1404439,
+        "errors": 0
+      },
+      "submit": {
+        "label": "board submit op @5000 ops",
+        "n": 20,
+        "p50": 15.7,
+        "p95": 30.21,
+        "p99": 31.4,
+        "max": 31.4,
+        "sqlPerCall": 11,
+        "sqlMax": 11,
+        "responseBytes": 449,
+        "errors": 0
+      },
+      "snapshots": 49,
+      "memBefore": {
+        "rssMB": 376,
+        "heapUsedMB": 47.9
+      },
+      "memAfter": {
+        "rssMB": 410.2,
+        "heapUsedMB": 89.2
+      }
+    },
+    {
+      "ops": 10000,
+      "fullLoad": {
+        "label": "board full state @10000 ops",
+        "n": 5,
+        "p50": 79.4,
+        "p95": 810.49,
+        "p99": 810.49,
+        "max": 810.49,
+        "sqlPerCall": 8,
+        "sqlMax": 9,
+        "responseBytes": 2808191,
+        "errors": 0
+      },
+      "submit": {
+        "label": "board submit op @10000 ops",
+        "n": 20,
+        "p50": 26.16,
+        "p95": 50.63,
+        "p99": 53.43,
+        "max": 53.43,
+        "sqlPerCall": 11,
+        "sqlMax": 11,
+        "responseBytes": 455,
+        "errors": 0
+      },
+      "snapshots": 99,
+      "memBefore": {
+        "rssMB": 491.4,
+        "heapUsedMB": 84.5
+      },
+      "memAfter": {
+        "rssMB": 521.2,
+        "heapUsedMB": 55.5
+      }
+    }
+  ],
+  "explain": [
+    {
+      "label": "board ops after seq",
+      "plan": "Index Scan using \"LiveBoardOp_boardId_seq_key\" on \"LiveBoardOp\"  (cost=0.29..784.48 rows=522 width=760) (actual time=0.075..2.853 rows=1020.00 loops=1)\n  Index Cond: ((\"boardId\" = 'cmwvijo9m008frkw6xjpeeelf'::text) AND (seq > '9000'::bigint))\n  Index Searches: 1\n  Buffers: shared hit=120 dirtied=1\nPlanning:\n  Buffers: shared hit=6\nPlanning Time: 0.335 ms\nExecution Time: 2.932 ms"
+    },
+    {
+      "label": "latest snapshot",
+      "plan": "Limit  (cost=0.14..0.39 rows=1 width=147) (actual time=0.019..0.019 rows=1.00 loops=1)\n  Buffers: shared hit=2\n  ->  Index Scan Backward using \"LiveBoardSnapshot_boardId_upToSeq_key\" on \"LiveBoardSnapshot\"  (cost=0.14..20.53 rows=83 width=147) (actual time=0.017..0.017 rows=1.00 loops=1)\n        Index Cond: (\"boardId\" = 'cmwvijo9m008frkw6xjpeeelf'::text)\n        Index Searches: 1\n        Buffers: shared hit=2\nPlanning:\n  Buffers: shared hit=21\nPlanning Time: 0.335 ms\nExecution Time: 0.045 ms"
+    },
+    {
+      "label": "attendance sessions of a class",
+      "plan": "Bitmap Heap Scan on \"LiveAttendanceSession\"  (cost=5.05..27.30 rows=100 width=204) (actual time=0.180..0.253 rows=100.00 loops=1)\n  Recheck Cond: (\"liveClassId\" = 'pfmwvijo31_l'::text)\n  Heap Blocks: exact=2\n  Buffers: shared hit=4\n  ->  Bitmap Index Scan on \"LiveAttendanceSession_liveClassId_userId_key\"  (cost=0.00..5.03 rows=100 width=0) (actual time=0.095..0.096 rows=100.00 loops=1)\n        Index Cond: (\"liveClassId\" = 'pfmwvijo31_l'::text)\n        Index Searches: 1\n        Buffers: shared hit=2\nPlanning:\n  Buffers: shared hit=110 dirtied=1\nPlanning Time: 2.808 ms\nExecution Time: 0.293 ms"
+    },
+    {
+      "label": "seat lookup",
+      "plan": "Seq Scan on \"LiveClassParticipant\"  (cost=0.00..3.50 rows=1 width=134) (actual time=0.031..0.113 rows=1.00 loops=1)\n  Filter: ((\"liveClassId\" = 'pfmwvijo31_l'::text) AND (\"userId\" = 'pfmwvijo31_s0'::text))\n  Rows Removed by Filter: 99\n  Buffers: shared hit=2\nPlanning:\n  Buffers: shared hit=15\nPlanning Time: 0.235 ms\nExecution Time: 0.137 ms"
+    }
+  ],
+  "finalMem": {
+    "rssMB": 522.3,
+    "heapUsedMB": 55.6
+  },
+  "finishedAt": "2026-11-25T02:42:49.373Z"
+}

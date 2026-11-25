@@ -7,7 +7,7 @@
  * the tab becomes visible, and every 4 s, so a lost notification or a dropped connection self-heals.
  * Countdowns use the server's clock (offset measured on each fetch), never the browser's.
  */
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useMaybeRoomContext } from '@livekit/components-react';
 import { RoomEvent, type Participant } from 'livekit-client';
 import { BarChart3, Check, CheckCircle2, ChevronDown, ChevronUp, EyeOff, ListChecks, Loader2, MessageCircleQuestion, Pin, Plus, ThumbsUp, Timer, Trash2, Eye } from 'lucide-react';
@@ -59,7 +59,9 @@ export function useActivity(liveId: string) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState('');
   const base = `/api/live/${encodeURIComponent(liveId)}`;
-  const load = useCallback(async () => {
+  const inflight = useRef<Promise<void> | null>(null);
+  const again = useRef(false);
+  const fetchOnce = useCallback(async () => {
     try {
       const sent = Date.now();
       const r = await fetch(`${base}/activity`, { cache: 'no-store' });
@@ -69,6 +71,13 @@ export function useActivity(liveId: string) {
       setData(d); setError('');
     } catch { setError('تعذّر الاتصال بالخادم'); }
   }, [base]);
+  /** Never two requests at once: a call during a request schedules exactly one more afterwards. */
+  const load = useCallback((): Promise<void> => {
+    if (inflight.current) { again.current = true; return inflight.current; }
+    const run = async () => { do { again.current = false; await fetchOnce(); } while (again.current); };
+    inflight.current = run().finally(() => { inflight.current = null; });
+    return inflight.current;
+  }, [fetchOnce]);
   useEffect(() => {
     const first = setTimeout(() => void load(), 0);
     const timer = setInterval(() => { if (document.visibilityState === 'visible') void load(); }, POLL_MS);
@@ -77,14 +86,22 @@ export function useActivity(liveId: string) {
     window.addEventListener('online', wake);
     return () => { clearTimeout(first); clearInterval(timer); document.removeEventListener('visibilitychange', wake); window.removeEventListener('online', wake); };
   }, [load]);
+  // Notices are coalesced: one reload in flight at most, a burst of notices becomes one reload, spread by a
+  // short random delay so a whole class does not hit the server in the same millisecond.
+  const pending = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const soon = useCallback(() => {
+    if (pending.current) return;
+    pending.current = setTimeout(() => { pending.current = null; void load(); }, 150 + Math.random() * 450);
+  }, [load]);
+  useEffect(() => () => { if (pending.current) clearTimeout(pending.current); }, []);
   useEffect(() => {
     if (!room) return;
-    const onData = (_d: Uint8Array, participant?: Participant, _k?: unknown, topic?: string) => { if (!participant && topic === TOPIC) void load(); };
+    const onData = (_d: Uint8Array, participant?: Participant, _k?: unknown, topic?: string) => { if (!participant && topic === TOPIC) soon(); };
     const onReconnected = () => void load();
     room.on(RoomEvent.DataReceived, onData);
     room.on(RoomEvent.Reconnected, onReconnected);
     return () => { room.off(RoomEvent.DataReceived, onData); room.off(RoomEvent.Reconnected, onReconnected); };
-  }, [room, load]);
+  }, [room, load, soon]);
   /** POSTs an action. A network failure is retried with the same body (and so the same client id). */
   const post = useCallback(async (path: 'polls' | 'quizzes' | 'questions', body: Record<string, unknown>, key = String(body.action)) => {
     setBusy(key);

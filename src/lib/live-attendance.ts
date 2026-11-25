@@ -486,12 +486,45 @@ function unionMs(ranges: { start: number; end: number }[]) {
   return sum;
 }
 
+/**
+ * The attendance part of classRows for MANY classes at once: one query per table for the whole course
+ * (enrolments, seats, sessions, policies, names) instead of ~12 per class. Same rules: students only
+ * (assistants excluded per class), correction > frozen result > provisional status under the class policy.
+ */
+async function courseRows<C extends { id: string; courseId: string; startedAt: Date | null; endedAt: Date | null; status: string }>(courseId: string, classes: C[], now: number) {
+  const ids = classes.map(c => c.id);
+  const [enrolled, seats, sessions, policies] = await Promise.all([
+    prisma.enrollment.findMany({ where: { courseId }, select: { userId: true } }),
+    prisma.liveClassParticipant.findMany({ where: { liveClassId: { in: ids }, role: { in: ['student', 'assistant'] } }, select: { liveClassId: true, userId: true, role: true } }),
+    prisma.liveAttendanceSession.findMany({ where: { liveClassId: { in: ids } } }),
+    prisma.liveAttendancePolicy.findMany({ where: { scopeKey: { in: [`course:${courseId}`, ...ids.map(id => `class:${id}`)] } } }),
+  ]);
+  const coursePolicy = policies.find(x => x.scopeKey === `course:${courseId}`);
+  const allIds = [...new Set([...enrolled.map(e => e.userId), ...seats.map(s => s.userId)])];
+  const users = new Map((await prisma.user.findMany({ where: { id: { in: allIds } }, select: { id: true, name: true } })).map(u => [u.id, u.name || 'طالب']));
+  return classes.map(c => {
+    const own = policies.find(x => x.scopeKey === `class:${c.id}`);
+    const policy = own ? { ...policyOf(own), source: 'class' as const } : coursePolicy ? { ...policyOf(coursePolicy), source: 'course' as const } : { ...NO_POLICY, source: 'none' as const };
+    const classSeats = seats.filter(s => s.liveClassId === c.id);
+    const assistants = new Set(classSeats.filter(s => s.role === 'assistant').map(s => s.userId));
+    const bySession = new Map(sessions.filter(s => s.liveClassId === c.id).map(s => [s.userId, s]));
+    const w = windowOf(c);
+    const rows = [...new Set([...enrolled.map(e => e.userId), ...classSeats.filter(s => s.role === 'student').map(s => s.userId)])]
+      .filter(id => !assistants.has(id)).map(userId => {
+        const s = bySession.get(userId);
+        const summary = s ? summaryOf(s) : summarize([], w, policy.graceSec, now);
+        const eff = statusOf(s ?? { overrideStatus: null, finalStatus: null, finalPercent: null }, classify(summary, policy, w, now));
+        return { userId, name: users.get(userId) ?? 'طالب', status: eff.status, percent: eff.percent, totalSec: summary.totalSec };
+      });
+    return { c, policy, rows };
+  });
+}
+
 /** Course-wide report: every class × every enrolled student. */
 export async function courseAttendance(actor: Actor, courseId: string, now = Date.now()) {
   const course = await requireCourseManager(actor, courseId);
   const classes = await prisma.liveClass.findMany({ where: { courseId, status: { in: ['live', 'ended'] } }, orderBy: { scheduledAt: 'asc' }, select: { id: true, title: true, courseId: true, status: true, startedAt: true, endedAt: true, scheduledAt: true } });
-  const perClass = [];
-  for (const c of classes) perClass.push({ c, ...(await classRows(c, now)) });
+  const perClass = await courseRows(courseId, classes, now);
   const students = new Map<string, { userId: string; name: string; classes: number; attended: number; totalSec: number; percentSum: number; statuses: Record<string, number> }>();
   for (const { rows } of perClass) for (const r of rows) {
     const s = students.get(r.userId) ?? { userId: r.userId, name: r.name, classes: 0, attended: 0, totalSec: 0, percentSum: 0, statuses: {} };

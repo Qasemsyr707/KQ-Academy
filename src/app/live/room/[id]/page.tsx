@@ -77,7 +77,8 @@ function ViewerRoom({ liveId, initialSettings, assistant, onLeave, breakout }: {
       {breakout?.canRejoin && <p className="kqc-alert" role="status">مجموعتك ما زالت مفتوحة. <button type="button" className="kqc-btn" onClick={() => void fetch(`/api/live/${encodeURIComponent(liveId)}/breakout`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'rejoin' }) })}>العودة إلى المجموعة</button></p>}
       {deviceError && <p className="kqc-alert err" role="alert">{deviceError}</p>}
       <div className="kqc-body">
-        <main className="kqc-stage" aria-label="المسرح الرئيسي" style={{ position: 'relative' }}>
+        {/* Hidden (not unmounted) while visiting a group: adaptive stream pauses the class video, the board keeps its state. */}
+        <main className="kqc-stage" aria-label="المسرح الرئيسي" style={{ position: 'relative', ...(visiting ? { display: 'none' } : {}) }}>
           <ClassroomMainStage liveId={liveId} board={board} mode={mode} video={<ClassroomStage view={view} />} />
           {!assistant && <StudentActivityOverlay api={activity} />}
         </main>

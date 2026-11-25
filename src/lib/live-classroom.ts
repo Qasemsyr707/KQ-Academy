@@ -69,12 +69,13 @@ export async function classroomAccess(actor: Actor, id: string) {
   if (!ID.test(id)) throw new ClassroomError(400, 'الجلسة غير صالحة');
   const session = await prisma.liveClass.findUnique({ where: { id }, select: SESSION_SELECT });
   if (!session) throw new ClassroomError(404, 'الجلسة غير موجودة');
-  if (await isHost(actor, session)) return { session, power: 'host' as const };
+  if (await isHost(actor, session)) return { session, power: 'host' as const, seat: null };
   const seat = await prisma.liveClassParticipant.findUnique({
     where: { liveClassId_userId: { liveClassId: id, userId: actor.id } }, select: { role: true, status: true },
   });
-  if (seat?.role === 'assistant' && seat.status === 'admitted') return { session, power: 'assistant' as const };
-  return { session, power: null };
+  if (seat?.role === 'assistant' && seat.status === 'admitted') return { session, power: 'assistant' as const, seat };
+  // The seat read here is returned so callers do not read it a second time (same request, same row).
+  return { session, power: null, seat };
 }
 
 async function audit(liveClassId: string, actorId: string, action: string, targetUserId?: string | null, detail?: object) {

@@ -32,7 +32,7 @@ function createTestPrisma() {
  * Tests that run platform-wide jobs (reconciliation, workers) use it so parallel test files never see
  * each other's rows. Only "kqt_*" schemas are ever created or dropped.
  */
-async function createIsolatedSchema(label) {
+async function createIsolatedSchema(label, clientOptions = {}) {
   const base = testDatabaseUrl();
   if (!base) throw new Error('Set KQ_SECURITY_TEST_DATABASE_URL explicitly to run PostgreSQL tests');
   const schema = `kqt_${String(label).replace(/[^a-z0-9]/gi, '').toLowerCase().slice(0, 20)}_${require('node:crypto').randomBytes(4).toString('hex')}`;
@@ -43,7 +43,7 @@ async function createIsolatedSchema(label) {
   const path = require('node:path');
   const cli = path.join(__dirname, '..', '..', 'node_modules', 'prisma', 'build', 'index.js');
   execFileSync(process.execPath, [cli, 'migrate', 'deploy'], { cwd: path.join(__dirname, '..', '..'), env: { ...process.env, DATABASE_URL: url.toString() }, stdio: 'pipe' });
-  const prisma = new PrismaClient({ datasources: { db: { url: url.toString() } } });
+  const prisma = new PrismaClient({ ...clientOptions, datasources: { db: { url: url.toString() } } });
   return {
     prisma, schema,
     async drop() {

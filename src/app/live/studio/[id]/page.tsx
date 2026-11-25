@@ -87,7 +87,7 @@ function StudioRoom({ liveId, phase, startError, initialSettings, onEnd }: {
       <ReconnectingBanner />
       {deviceError && <p className="kqc-alert err" role="alert">{deviceError}</p>}
       <div className="kqc-body">
-        <main className="kqc-stage" aria-label="المسرح الرئيسي"><ClassroomMainStage liveId={liveId} board={board} mode={mode} video={<ClassroomStage view={view} />} /></main>
+        <main className="kqc-stage" aria-label="المسرح الرئيسي" style={visiting ? { display: 'none' } : undefined}><ClassroomMainStage liveId={liveId} board={board} mode={mode} video={<ClassroomStage view={view} />} /></main>
         <SidePanel open={panelOpen} tabs={[
           { id: 'people', label: `المشاركون${pending ? ` • ${pending} ينتظر` : ''}${hands ? ` • ✋${hands}` : ''}`, content: <ParticipantsPanel panel={panel} /> },
           { id: 'chat', label: 'الدردشة', content: <ChatBox chat={chat} /> },

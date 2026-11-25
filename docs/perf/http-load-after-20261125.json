@@ -1,0 +1,55 @@
+{
+  "origin": "http://127.0.0.1:3331",
+  "levels": [
+    25,
+    50,
+    100
+  ],
+  "rounds": 5,
+  "startedAt": "2026-11-25T03:15:53.678Z",
+  "runs": [
+    {
+      "students": 25,
+      "requests": 625,
+      "seconds": 4.79,
+      "throughputPerSec": 130.4,
+      "p50": 174.6,
+      "p95": 332.9,
+      "p99": 538.4,
+      "status": {
+        "200": 625
+      },
+      "errorRate": 0,
+      "avgBytes": 237
+    },
+    {
+      "students": 50,
+      "requests": 1250,
+      "seconds": 6.69,
+      "throughputPerSec": 186.9,
+      "p50": 260.1,
+      "p95": 363.1,
+      "p99": 485.1,
+      "status": {
+        "200": 1250
+      },
+      "errorRate": 0,
+      "avgBytes": 237
+    },
+    {
+      "students": 100,
+      "requests": 2500,
+      "seconds": 11.4,
+      "throughputPerSec": 219.4,
+      "p50": 473.8,
+      "p95": 588.2,
+      "p99": 632.7,
+      "status": {
+        "200": 2500
+      },
+      "errorRate": 0,
+      "avgBytes": 237
+    }
+  ],
+  "finishedAt": "2026-11-25T03:16:19.195Z"
+}

@@ -50,9 +50,8 @@ const OPEN_SESSION = ['DRAFT', 'OPENING', 'ACTIVE', 'CLOSING'];
 /** host, assistant (with or without management rights), or a student with an admitted seat. */
 async function who(actor: Actor, liveId: string) {
   if (!ID.test(liveId)) fail(400, 'الجلسة غير صالحة');
-  const { session, power } = await classroomAccess(actor, liveId);
+  const { session, power, seat } = await classroomAccess(actor, liveId);
   if (power) return { session, power };
-  const seat = await prisma.liveClassParticipant.findUnique({ where: { liveClassId_userId: { liveClassId: liveId, userId: actor.id } }, select: { status: true } });
   const enrolled = await prisma.enrollment.findUnique({ where: { userId_courseId: { userId: actor.id, courseId: session.course.id } }, select: { id: true } });
   if (seat?.status !== 'admitted' || !enrolled) fail(403, 'لا تملك صلاحية الوصول إلى هذه الحصة');
   return { session, power: 'student' as const };
@@ -95,7 +94,8 @@ async function notify(liveId: string, roomIds: string[] = [], t = 'state') {
   const svc = roomService();
   if (!svc) return;
   const body = new TextEncoder().encode(JSON.stringify({ t }));
-  for (const room of [roomName(liveId), ...roomIds.map(breakoutRoomName)]) {
+  // Group chat concerns only that group: notifying the whole class made every student reload on every message.
+  for (const room of [...(t === 'chat' ? [] : [roomName(liveId)]), ...roomIds.map(breakoutRoomName)]) {
     await svc.sendData(room, body, DataPacket_Kind.RELIABLE, { topic: BREAKOUT_TOPIC }).catch(() => undefined);
   }
 }
@@ -110,6 +110,21 @@ async function kick(roomId: string, identity: string) {
 // ------------------------------------------------------------------ timers (server clock)
 
 /** Moves timed-out sessions to CLOSING, and CLOSING sessions past their grace to CLOSED. */
+const HEARTBEAT_MS = 8000;
+const SETTLE_EVERY_MS = 1000;
+const lastSettle = new Map<string, number>();
+/**
+ * Read paths call this on every poll; per class it runs at most once a second per server process. Timers
+ * stay exact to within that second (and the scheduled worker settles them too); writes are unaffected.
+ */
+async function settleSoon(liveId: string) {
+  const t = Date.now();
+  if (t - (lastSettle.get(liveId) ?? 0) < SETTLE_EVERY_MS) return 0;
+  lastSettle.set(liveId, t);
+  if (lastSettle.size > 2000) lastSettle.delete(lastSettle.keys().next().value as string);
+  return settleBreakouts(liveId);
+}
+
 export async function settleBreakouts(liveId?: string) {
   const t = now();
   const where = liveId ? { liveClassId: liveId } : {};
@@ -476,14 +491,16 @@ async function studentAction(actor: Actor, liveId: string, raw: Record<string, u
  */
 export async function myBreakout(actor: Actor, liveId: string) {
   const { power } = await who(actor, liveId);
-  await settleBreakouts(liveId);
+  await settleSoon(liveId);
   let { s, a, room } = await myAssignment(actor.id, liveId);
   if (power === 'student' && s?.status === 'ACTIVE' && !a && s.autoAssignLate) {
     await locked(liveId, tx => assignUnassigned(tx, s!, 'system', [actor.id]));
     ({ s, a, room } = await myAssignment(actor.id, liveId));
     if (a) await notify(liveId, [a.roomId]);
   }
-  if (a) await prisma.breakoutAssignment.update({ where: { id: a.id }, data: { lastSeenAt: now() } });
+  // Presence heartbeat: the dashboard treats "seen within 15 s" as present, so rewriting the row on every
+  // 4 s poll is unnecessary; refreshing it once it is 8 s old keeps it under 12 s old in the worst case.
+  if (a && (!a.lastSeenAt || now().getTime() - a.lastSeenAt.getTime() >= HEARTBEAT_MS)) await prisma.breakoutAssignment.update({ where: { id: a.id }, data: { lastSeenAt: now() } });
   const latest = await current(liveId);
   const inRoom = power === 'student' && !!a && !a.returnedAt && room?.status === 'OPEN' && s?.status === 'ACTIVE';
   const members = inRoom ? await prisma.breakoutAssignment.findMany({ where: { roomId: room!.id, returnedAt: null }, select: { userId: true, handRaisedAt: true } }) : [];

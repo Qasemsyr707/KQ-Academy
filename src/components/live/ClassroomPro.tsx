@@ -13,6 +13,7 @@ import {
   type TrackReferenceOrPlaceholder,
 } from '@livekit/components-react';
 import { ConnectionQuality, ConnectionState, Track, type RoomOptions } from 'livekit-client';
+import { NOTICE_TEXT, connectionNotice, type ConnState, type Quality } from '@/components/live/connection-notice';
 import {
   Check, Crown, Grid3x3, Hand, Lock, LockOpen, LogOut, MicOff, Pin, PinOff, ShieldCheck, ShieldOff, Signal, Speaker, User, UserMinus, Users, Volume2, X,
 } from 'lucide-react';
@@ -276,10 +277,42 @@ export function ConnectingScreen({ error, renderError }: { error: string; render
   );
 }
 
+const STATE_KEY: Record<string, ConnState> = {
+  [ConnectionState.Connected]: 'connected', [ConnectionState.Connecting]: 'connecting', [ConnectionState.Reconnecting]: 'reconnecting',
+  [ConnectionState.SignalReconnecting]: 'signalReconnecting', [ConnectionState.Disconnected]: 'disconnected',
+};
+const QUALITY_KEY: Record<string, Quality> = {
+  [ConnectionQuality.Excellent]: 'excellent', [ConnectionQuality.Good]: 'good', [ConnectionQuality.Poor]: 'poor', [ConnectionQuality.Lost]: 'lost',
+};
+
+/** Reconnecting / reconnected / weak own network — see connection-notice.ts for the rules. */
 export function ReconnectingBanner() {
-  const state = useConnectionState();
-  if (state !== ConnectionState.Reconnecting && state !== ConnectionState.SignalReconnecting) return null;
-  return <p className="kqc-alert" role="status">انقطع الاتصال مؤقتاً. نعيد الاتصال تلقائياً ولن تنتهي الحصة بسبب ذلك…</p>;
+  const state = STATE_KEY[useConnectionState()] ?? 'disconnected';
+  const quality = QUALITY_KEY[useConnectionQualityIndicator().quality] ?? 'unknown';
+  const [poorSince, setPoorSince] = useState<number | null>(null);
+  const [reconnectedAt, setReconnectedAt] = useState<number | null>(null);
+  const [now, setNow] = useState(0);
+  const was = useRef(state);
+  useEffect(() => {
+    const t = setTimeout(() => {
+      const at = Date.now();
+      if ((was.current === 'reconnecting' || was.current === 'signalReconnecting') && state === 'connected') setReconnectedAt(at);
+      was.current = state;
+      setPoorSince(p => (quality === 'poor' || quality === 'lost' ? p ?? at : null));
+      setNow(at);
+    }, 0);
+    return () => clearTimeout(t);
+  }, [state, quality]);
+  // A light 1 s tick only while a timed notice may change (poor network pending, or "reconnected" showing).
+  const timing = poorSince !== null || reconnectedAt !== null;
+  useEffect(() => {
+    if (!timing) return;
+    const i = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(i);
+  }, [timing]);
+  const notice = connectionNotice({ state, quality, poorSince, reconnectedAt, now });
+  if (!notice) return null;
+  return <p className={`kqc-alert${notice === 'reconnected' ? ' ok' : ''}`} role="status" aria-live="polite">{NOTICE_TEXT[notice]}</p>;
 }
 
 /** Alt+M mic, Alt+V camera, Alt+S screen, Alt+L layout, Alt+P panel. Ignored while typing. */
@@ -501,8 +534,10 @@ export function HandButton({ liveId }: { liveId: string }) {
     const sync = () => fetch(`/api/live/${encodeURIComponent(liveId)}/hand`, { cache: 'no-store' }).then(r => r.ok ? r.json() : null)
       .then(j => { if (alive && j) setRaised(!!j.handRaised); }).catch(() => undefined);
     void sync();
-    const t = setInterval(sync, 8000);
-    return () => { alive = false; clearInterval(t); };
+    const t = setInterval(() => { if (document.visibilityState === 'visible') void sync(); }, 8000);
+    const wake = () => { if (document.visibilityState === 'visible') void sync(); };
+    document.addEventListener('visibilitychange', wake);
+    return () => { alive = false; clearInterval(t); document.removeEventListener('visibilitychange', wake); };
   }, [liveId]);
   const toggle = useCallback(async () => {
     setError('');
