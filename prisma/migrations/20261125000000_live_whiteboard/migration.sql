@@ -111,22 +111,22 @@ CREATE UNIQUE INDEX IF NOT EXISTS "LiveBoardGrant_boardId_userId_key" ON "LiveBo
 CREATE INDEX IF NOT EXISTS "LiveBoardFile_boardId_idx" ON "LiveBoardFile"("boardId");
 
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveBoard_liveClassId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveBoard_liveClassId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LiveBoard" ADD CONSTRAINT "LiveBoard_liveClassId_fkey" FOREIGN KEY ("liveClassId") REFERENCES "LiveClass"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveBoardPage_boardId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveBoardPage_boardId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LiveBoardPage" ADD CONSTRAINT "LiveBoardPage_boardId_fkey" FOREIGN KEY ("boardId") REFERENCES "LiveBoard"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveBoardOp_boardId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveBoardOp_boardId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LiveBoardOp" ADD CONSTRAINT "LiveBoardOp_boardId_fkey" FOREIGN KEY ("boardId") REFERENCES "LiveBoard"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveBoardSnapshot_boardId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveBoardSnapshot_boardId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LiveBoardSnapshot" ADD CONSTRAINT "LiveBoardSnapshot_boardId_fkey" FOREIGN KEY ("boardId") REFERENCES "LiveBoard"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveBoardGrant_boardId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveBoardGrant_boardId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LiveBoardGrant" ADD CONSTRAINT "LiveBoardGrant_boardId_fkey" FOREIGN KEY ("boardId") REFERENCES "LiveBoard"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveBoardFile_boardId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveBoardFile_boardId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LiveBoardFile" ADD CONSTRAINT "LiveBoardFile_boardId_fkey" FOREIGN KEY ("boardId") REFERENCES "LiveBoard"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
 END $$;

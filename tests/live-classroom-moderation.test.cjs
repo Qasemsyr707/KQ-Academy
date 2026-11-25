@@ -40,7 +40,15 @@ function harness({ actor = { id: 'teacher-1', role: 'INSTRUCTOR' }, settings = {
       upsert: async ({ where, update, create }) => { db.seats[key(where)] = db.seats[key(where)] ? Object.assign(db.seats[key(where)], update) : { ...create }; return db.seats[key(where)]; },
       count: async ({ where }) => (db.seats[where.userId] ? 1 : 0),
     },
-    user: { findUnique: async ({ where }) => (where.id in users ? users[where.id] : where.id.startsWith('s') ? { id: where.id, role: 'STUDENT', isBanned: false, name: `Student ${where.id}` } : { id: where.id, role: 'INSTRUCTOR', isBanned: false, name: 'Teacher' }) },
+    user: (() => {
+      const one = id => (id in users ? users[id] : id.startsWith('s') ? { id, role: 'STUDENT', isBanned: false, name: `Student ${id}` } : { id, role: 'INSTRUCTOR', isBanned: false, name: 'Teacher' });
+      const match = (u, where) => (where.isBanned === undefined || u.isBanned === where.isBanned);
+      return {
+        findUnique: async ({ where }) => one(where.id),
+        findFirst: async ({ where }) => { const u = one(where.id); return match(u, where) ? u : null; },
+        findMany: async ({ where }) => (where.id?.in ?? []).map(one).filter(u => match(u, where)),
+      };
+    })(),
     enrollment: { findUnique: async () => ({ id: 'e' }) },
     liveClassAuditLog: { create: async ({ data }) => { db.audit.push(data); return data; }, findMany: async () => [] },
   };
@@ -245,4 +253,12 @@ test('a join to a class room whose class no longer exists is removed', async () 
   const h = harness();
   assert.equal(await h.lib.enforceJoin('live_deleted1', 's1'), true);
   assert.deepEqual(h.calls.filter(c => c[0] === 'remove').map(c => [c[1], c[2]]), [['live_deleted1', 's1']]);
+});
+
+test('a banned account is removed even with an admitted seat (join webhook and sweep)', async () => {
+  const h = harness({ users: { s9: { id: 's9', role: 'STUDENT', isBanned: true, name: 'Banned' } }, seats: { s9: { status: 'admitted', role: 'student' } }, connected: ['s9', 's1'] });
+  assert.equal(await h.lib.enforceJoin('live_c1', 's9'), true, 'join refused');
+  assert.deepEqual(h.db.audit.at(-1).detail, { seat: 'banned' });
+  assert.equal(await h.lib.enforceJoin('live_c1', 's1'), false, 'admitted, not banned: stays');
+  assert.deepEqual(await h.lib.sweepClass('c1', true), ['s9'], 'the sweep removes only the banned account');
 });

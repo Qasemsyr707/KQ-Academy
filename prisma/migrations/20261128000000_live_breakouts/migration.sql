@@ -143,25 +143,25 @@ CREATE UNIQUE INDEX IF NOT EXISTS "BreakoutMessage_sessionId_userId_clientId_key
 CREATE INDEX IF NOT EXISTS "BreakoutHelpRequest_sessionId_status_idx" ON "BreakoutHelpRequest"("sessionId", "status");
 
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'BreakoutSession_liveClassId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'BreakoutSession_liveClassId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "BreakoutSession" ADD CONSTRAINT "BreakoutSession_liveClassId_fkey" FOREIGN KEY ("liveClassId") REFERENCES "LiveClass"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'BreakoutRoom_sessionId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'BreakoutRoom_sessionId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "BreakoutRoom" ADD CONSTRAINT "BreakoutRoom_sessionId_fkey" FOREIGN KEY ("sessionId") REFERENCES "BreakoutSession"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'BreakoutAssignment_sessionId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'BreakoutAssignment_sessionId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "BreakoutAssignment" ADD CONSTRAINT "BreakoutAssignment_sessionId_fkey" FOREIGN KEY ("sessionId") REFERENCES "BreakoutSession"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'BreakoutAssignment_roomId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'BreakoutAssignment_roomId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "BreakoutAssignment" ADD CONSTRAINT "BreakoutAssignment_roomId_fkey" FOREIGN KEY ("roomId") REFERENCES "BreakoutRoom"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'BreakoutEvent_sessionId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'BreakoutEvent_sessionId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "BreakoutEvent" ADD CONSTRAINT "BreakoutEvent_sessionId_fkey" FOREIGN KEY ("sessionId") REFERENCES "BreakoutSession"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'BreakoutMessage_sessionId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'BreakoutMessage_sessionId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "BreakoutMessage" ADD CONSTRAINT "BreakoutMessage_sessionId_fkey" FOREIGN KEY ("sessionId") REFERENCES "BreakoutSession"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'BreakoutHelpRequest_sessionId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'BreakoutHelpRequest_sessionId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "BreakoutHelpRequest" ADD CONSTRAINT "BreakoutHelpRequest_sessionId_fkey" FOREIGN KEY ("sessionId") REFERENCES "BreakoutSession"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
 END $$;

@@ -140,25 +140,25 @@ CREATE UNIQUE INDEX IF NOT EXISTS "LiveQuestion_liveClassId_userId_clientId_key"
 CREATE UNIQUE INDEX IF NOT EXISTS "LiveQuestionVote_questionId_userId_key" ON "LiveQuestionVote"("questionId", "userId");
 
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LivePoll_liveClassId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LivePoll_liveClassId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LivePoll" ADD CONSTRAINT "LivePoll_liveClassId_fkey" FOREIGN KEY ("liveClassId") REFERENCES "LiveClass"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LivePollVote_pollId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LivePollVote_pollId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LivePollVote" ADD CONSTRAINT "LivePollVote_pollId_fkey" FOREIGN KEY ("pollId") REFERENCES "LivePoll"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveQuiz_liveClassId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveQuiz_liveClassId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LiveQuiz" ADD CONSTRAINT "LiveQuiz_liveClassId_fkey" FOREIGN KEY ("liveClassId") REFERENCES "LiveClass"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveQuizQuestion_quizId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveQuizQuestion_quizId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LiveQuizQuestion" ADD CONSTRAINT "LiveQuizQuestion_quizId_fkey" FOREIGN KEY ("quizId") REFERENCES "LiveQuiz"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveQuizAttempt_quizId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveQuizAttempt_quizId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LiveQuizAttempt" ADD CONSTRAINT "LiveQuizAttempt_quizId_fkey" FOREIGN KEY ("quizId") REFERENCES "LiveQuiz"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveQuestion_liveClassId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveQuestion_liveClassId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LiveQuestion" ADD CONSTRAINT "LiveQuestion_liveClassId_fkey" FOREIGN KEY ("liveClassId") REFERENCES "LiveClass"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveQuestionVote_questionId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveQuestionVote_questionId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LiveQuestionVote" ADD CONSTRAINT "LiveQuestionVote_questionId_fkey" FOREIGN KEY ("questionId") REFERENCES "LiveQuestion"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
 END $$;

@@ -109,16 +109,16 @@ CREATE INDEX IF NOT EXISTS "LiveRecordingMarker_recordingId_offsetMs_idx" ON "Li
 CREATE UNIQUE INDEX IF NOT EXISTS "LiveRecordingProgress_recordingId_userId_key" ON "LiveRecordingProgress"("recordingId", "userId");
 
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveRecording_liveClassId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveRecording_liveClassId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LiveRecording" ADD CONSTRAINT "LiveRecording_liveClassId_fkey" FOREIGN KEY ("liveClassId") REFERENCES "LiveClass"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveRecordingEvent_recordingId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveRecordingEvent_recordingId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LiveRecordingEvent" ADD CONSTRAINT "LiveRecordingEvent_recordingId_fkey" FOREIGN KEY ("recordingId") REFERENCES "LiveRecording"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveRecordingMarker_recordingId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveRecordingMarker_recordingId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LiveRecordingMarker" ADD CONSTRAINT "LiveRecordingMarker_recordingId_fkey" FOREIGN KEY ("recordingId") REFERENCES "LiveRecording"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveRecordingProgress_recordingId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveRecordingProgress_recordingId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LiveRecordingProgress" ADD CONSTRAINT "LiveRecordingProgress_recordingId_fkey" FOREIGN KEY ("recordingId") REFERENCES "LiveRecording"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
 END $$;

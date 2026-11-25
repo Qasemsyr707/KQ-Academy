@@ -278,84 +278,84 @@ CREATE INDEX IF NOT EXISTS "LectureAIEvent_liveClassId_createdAt_idx" ON "Lectur
 
 -- AddForeignKey
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureAIJob_liveClassId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureAIJob_liveClassId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LectureAIJob" ADD CONSTRAINT "LectureAIJob_liveClassId_fkey" FOREIGN KEY ("liveClassId") REFERENCES "LiveClass"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
 END $$;
 
 -- AddForeignKey
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureTranscript_liveClassId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureTranscript_liveClassId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LectureTranscript" ADD CONSTRAINT "LectureTranscript_liveClassId_fkey" FOREIGN KEY ("liveClassId") REFERENCES "LiveClass"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
 END $$;
 
 -- AddForeignKey
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'TranscriptSegment_transcriptId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'TranscriptSegment_transcriptId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "TranscriptSegment" ADD CONSTRAINT "TranscriptSegment_transcriptId_fkey" FOREIGN KEY ("transcriptId") REFERENCES "LectureTranscript"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
 END $$;
 
 -- AddForeignKey
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureSummary_liveClassId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureSummary_liveClassId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LectureSummary" ADD CONSTRAINT "LectureSummary_liveClassId_fkey" FOREIGN KEY ("liveClassId") REFERENCES "LiveClass"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
 END $$;
 
 -- AddForeignKey
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureChapter_liveClassId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureChapter_liveClassId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LectureChapter" ADD CONSTRAINT "LectureChapter_liveClassId_fkey" FOREIGN KEY ("liveClassId") REFERENCES "LiveClass"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
 END $$;
 
 -- AddForeignKey
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureKnowledgeChunk_liveClassId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureKnowledgeChunk_liveClassId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LectureKnowledgeChunk" ADD CONSTRAINT "LectureKnowledgeChunk_liveClassId_fkey" FOREIGN KEY ("liveClassId") REFERENCES "LiveClass"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
 END $$;
 
 -- AddForeignKey
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureAIQuestion_liveClassId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureAIQuestion_liveClassId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LectureAIQuestion" ADD CONSTRAINT "LectureAIQuestion_liveClassId_fkey" FOREIGN KEY ("liveClassId") REFERENCES "LiveClass"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
 END $$;
 
 -- AddForeignKey
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureFlashcard_liveClassId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureFlashcard_liveClassId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LectureFlashcard" ADD CONSTRAINT "LectureFlashcard_liveClassId_fkey" FOREIGN KEY ("liveClassId") REFERENCES "LiveClass"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
 END $$;
 
 -- AddForeignKey
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureAIConversation_userId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureAIConversation_userId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LectureAIConversation" ADD CONSTRAINT "LectureAIConversation_userId_fkey" FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
 END $$;
 
 -- AddForeignKey
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureAIConversation_courseId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureAIConversation_courseId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LectureAIConversation" ADD CONSTRAINT "LectureAIConversation_courseId_fkey" FOREIGN KEY ("courseId") REFERENCES "Course"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
 END $$;
 
 -- AddForeignKey
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureAIMessage_conversationId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureAIMessage_conversationId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LectureAIMessage" ADD CONSTRAINT "LectureAIMessage_conversationId_fkey" FOREIGN KEY ("conversationId") REFERENCES "LectureAIConversation"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
 END $$;
 
 -- AddForeignKey
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureAIEvent_liveClassId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LectureAIEvent_liveClassId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LectureAIEvent" ADD CONSTRAINT "LectureAIEvent_liveClassId_fkey" FOREIGN KEY ("liveClassId") REFERENCES "LiveClass"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
 END $$;

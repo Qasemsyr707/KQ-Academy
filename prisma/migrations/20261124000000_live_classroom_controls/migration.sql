@@ -39,15 +39,15 @@ CREATE TABLE IF NOT EXISTS "LiveClassAuditLog" (
 CREATE INDEX IF NOT EXISTS "LiveClassAuditLog_liveClassId_createdAt_idx" ON "LiveClassAuditLog"("liveClassId", "createdAt");
 
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveClassParticipant_liveClassId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveClassParticipant_liveClassId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LiveClassParticipant" ADD CONSTRAINT "LiveClassParticipant_liveClassId_fkey"
       FOREIGN KEY ("liveClassId") REFERENCES "LiveClass"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveClassParticipant_userId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveClassParticipant_userId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LiveClassParticipant" ADD CONSTRAINT "LiveClassParticipant_userId_fkey"
       FOREIGN KEY ("userId") REFERENCES "User"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveClassAuditLog_liveClassId_fkey') THEN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'LiveClassAuditLog_liveClassId_fkey' AND connamespace = current_schema()::regnamespace) THEN
     ALTER TABLE "LiveClassAuditLog" ADD CONSTRAINT "LiveClassAuditLog_liveClassId_fkey"
       FOREIGN KEY ("liveClassId") REFERENCES "LiveClass"("id") ON DELETE CASCADE ON UPDATE CASCADE;
   END IF;

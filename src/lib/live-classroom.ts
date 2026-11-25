@@ -129,10 +129,13 @@ async function enforceSeats(svc: RoomServiceClient, id: string,
   });
   const byUser = new Map(list.map(s => [s.userId, s.status]));
   const session = await prisma.liveClass.findUnique({ where: { id }, select: SESSION_SELECT });
+  // Banned accounts are removed even with an admitted seat: a ban must end live access, not only new tokens.
+  const admitted = list.filter(s => s.status === 'admitted').map(s => s.userId);
+  const banned = new Set(admitted.length ? (await prisma.user.findMany({ where: { id: { in: admitted }, isBanned: true }, select: { id: true } })).map(u => u.id) : []);
   const removed: string[] = [];
   for (const identity of new Set(identities)) {
     const status = byUser.get(identity);
-    if (status === 'admitted') continue;
+    if (status === 'admitted' && !banned.has(identity)) continue;
     if (!status && session && await seatlessAllowed(identity, session)) continue;
     try {
       await kick(svc, roomName(id), identity);
@@ -181,9 +184,11 @@ export async function enforceJoin(room: string | undefined, identity: string | u
     const seat = await prisma.liveClassParticipant.findUnique({
       where: { liveClassId_userId: { liveClassId: id, userId: identity } }, select: { status: true },
     });
-    if (seat?.status === 'admitted') return false;
+    // An admitted seat is not enough once the account is banned (the ban may come after the seat).
+    const banned = seat?.status === 'admitted' && !!(await prisma.user.findFirst({ where: { id: identity, isBanned: true }, select: { id: true } }));
+    if (seat?.status === 'admitted' && !banned) return false;
     if (!seat && await seatlessAllowed(identity, session)) return false;
-    reason = seat?.status ?? 'none';
+    reason = banned ? 'banned' : seat?.status ?? 'none';
   }
   await kick(svc, room, identity);
   if (session) await audit(id, 'system', 'enforceRemoval', ID.test(identity) ? identity : null, { seat: reason }).catch(() => undefined);

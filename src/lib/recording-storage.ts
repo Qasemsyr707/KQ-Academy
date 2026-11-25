@@ -46,25 +46,41 @@ export const isRecordingKey = (key: string) => KEY.test(key);
 
 const sha256 = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
 const hmac = (key: Buffer | string, data: string) => createHmac('sha256', key).update(data).digest();
-const encodeKey = (key: string) => key.split('/').map(part => encodeURIComponent(part)).join('/');
+/** RFC 3986 encoding as SigV4 requires (encodeURIComponent leaves !'()* unencoded). */
+const rfc3986 = (s: string) => encodeURIComponent(s).replace(/[!'()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+const encodeKey = (key: string) => key.split('/').map(part => rfc3986(part)).join('/');
 
-/** Signs one request (path-style URL). Exported for tests. */
+/**
+ * AWS Signature Version 4 (header-based), as specified by AWS. Pure: the caller passes the date.
+ * - canonical URI: given already encoded (S3 encodes each path segment once, never twice);
+ * - canonical query: parameters sorted by name, names and values RFC 3986 encoded ("" values kept as "k=");
+ * - canonical headers: lower-case names, trimmed values, sorted; the same list is the SignedHeaders.
+ * Verified against AWS's published examples in tests/recording-storage-sigv4.test.cjs.
+ */
+export function signV4(r: { method: string; path: string; query?: Record<string, string>; headers: Record<string, string>; payloadHash: string;
+  amzDate: string; region: string; service: string; accessKey: string; secretKey: string }) {
+  const day = r.amzDate.slice(0, 8);
+  const headers = Object.fromEntries(Object.entries(r.headers).map(([k, v]) => [k.toLowerCase(), v.trim().replace(/\s+/g, ' ')]));
+  const signed = Object.keys(headers).sort();
+  const query = Object.entries(r.query ?? {}).map(([k, v]) => [rfc3986(k), rfc3986(v)]).sort(([a, x], [b, y]) => (a < b ? -1 : a > b ? 1 : x < y ? -1 : x > y ? 1 : 0))
+    .map(([k, v]) => `${k}=${v}`).join('&');
+  const canonical = [r.method, r.path, query, ...signed.map(h => `${h}:${headers[h]}`), '', signed.join(';'), r.payloadHash].join('\n');
+  const scope = `${day}/${r.region}/${r.service}/aws4_request`;
+  const toSign = ['AWS4-HMAC-SHA256', r.amzDate, scope, sha256(canonical)].join('\n');
+  const signingKey = signingKeyOf(r.secretKey, day, r.region, r.service);
+  const signature = createHmac('sha256', signingKey).update(toSign).digest('hex');
+  return { canonical, toSign, signature, authorization: `AWS4-HMAC-SHA256 Credential=${r.accessKey}/${scope}, SignedHeaders=${signed.join(';')}, Signature=${signature}` };
+}
+export const signingKeyOf = (secret: string, day: string, region: string, service: string) =>
+  hmac(hmac(hmac(hmac(`AWS4${secret}`, day), region), service), 'aws4_request');
+
+/** Signs one request to the recordings bucket (path-style URL). Exported for tests. */
 export function signRequest(config: StorageConfig, method: string, key: string, now = new Date(), payloadHash = 'UNSIGNED-PAYLOAD') {
   const url = new URL(`${config.endpoint}/${config.bucket}/${encodeKey(key)}`);
   const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
-  const day = amzDate.slice(0, 8);
-  const headers: Record<string, string> = { host: url.host, 'x-amz-content-sha256': payloadHash, 'x-amz-date': amzDate };
-  const signed = Object.keys(headers).sort();
-  const canonical = [method, url.pathname, '', ...signed.map(h => `${h}:${headers[h]}`), '', signed.join(';'), payloadHash].join('\n');
-  const scope = `${day}/${config.region}/s3/aws4_request`;
-  const toSign = ['AWS4-HMAC-SHA256', amzDate, scope, sha256(canonical)].join('\n');
-  const signingKey = hmac(hmac(hmac(hmac(`AWS4${config.secretKey}`, day), config.region), 's3'), 'aws4_request');
-  const signature = createHmac('sha256', signingKey).update(toSign).digest('hex');
-  return {
-    url: url.toString(),
-    headers: { 'x-amz-content-sha256': payloadHash, 'x-amz-date': amzDate,
-      authorization: `AWS4-HMAC-SHA256 Credential=${config.accessKey}/${scope}, SignedHeaders=${signed.join(';')}, Signature=${signature}` },
-  };
+  const { authorization } = signV4({ method, path: url.pathname, headers: { host: url.host, 'x-amz-content-sha256': payloadHash, 'x-amz-date': amzDate },
+    payloadHash, amzDate, region: config.region, service: 's3', accessKey: config.accessKey, secretKey: config.secretKey });
+  return { url: url.toString(), headers: { 'x-amz-content-sha256': payloadHash, 'x-amz-date': amzDate, authorization } };
 }
 
 function need(config: StorageConfig | null) {
