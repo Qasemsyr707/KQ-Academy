@@ -285,57 +285,211 @@ test('V3: a V2 file record is imported read-only (same video, no create, files k
   assert.equal(JSON.parse(await readFile(path.join(legacy, 'video.json'), 'utf8')).videoId, VIDEO, 'V2 files are never deleted');
 });
 
-test('V3: an uncertain create is settled from Bunny after the grace period (adopted, never created twice)', async t => {
-  let posts = 0;
-  const listed = [];
-  const { create } = await harness(t, { responder: async (url, init) => {
-    if (init.method === 'POST') { posts++; throw Error('connection lost after POST'); }
-    if (/\/videos\?/.test(String(url))) { listed.push(String(url)); return Response.json({ items: [{ guid: VIDEO, title: 'Lesson', videoLibraryId: Number(LIBRARY), status: 0, dateUploaded: new Date(NOW * 1000).toISOString().replace('Z', '') }] }); }
+// ---- Lost create response: reconciliation policy (never re-create after an uncertain outcome) ----
+const at = seconds => new Date((NOW + seconds) * 1000);
+const item = (guid, title = 'Lesson', seconds = 0) => ({ guid, title, videoLibraryId: Number(LIBRARY), status: 0, dateUploaded: at(seconds).toISOString().replace('Z', '') });
+const listing = items => Response.json({ totalItems: items.length, currentPage: 1, itemsPerPage: 100, items });
+/** Bunny double: POST outcome scripted; the search answers from `state.items` (or a scripted response). */
+function lostCreate(t, extra = {}) {
+  const state = { posts: 0, lists: 0, items: [], post: 'lost', list: null, ...extra };
+  const responder = async (url, init) => {
+    if (init.method === 'POST') {
+      state.posts++;
+      const outcome = typeof state.post === 'function' ? state.post(state.posts) : state.post;
+      if (outcome === 'lost') throw Error('connection lost after POST');
+      if (typeof outcome === 'number') return new Response('{}', { status: outcome });
+      return pending();
+    }
+    if (/\/videos\?/.test(String(url))) { state.lists++; return state.list ? state.list(state, String(url)) : listing(state.items); }
     return pending();
-  } });
+  };
+  return { state, responder };
+}
+const clock = (t, seconds) => t.mock.method(Date, 'now', () => (NOW + seconds) * 1000);
+
+test('V3 recovery: a lost create is adopted once Bunny shows it; never created twice', async t => {
+  const { state, responder } = lostCreate(t);
+  const { create, operations } = await harness(t, { responder });
   assert.equal((await create(request({ ...SCOPE, title: 'Lesson' }))).status, 500);
   const early = await create(request({ ...SCOPE, title: 'Lesson' }));
-  assert.equal(early.status, 409);
-  assert.equal((await early.json()).code, 'create_uncertain');
-  t.mock.method(Date, 'now', () => (NOW + 120) * 1000);
+  assert.equal((await early.json()).code, 'create_uncertain', 'inside the grace delay: no search, no create');
+  assert.equal(state.lists, 0);
+  clock(t, 120);
+  state.items = [item(VIDEO)];
   const settled = await create(request({ ...SCOPE, title: 'Lesson' }));
   assert.equal(settled.status, 200);
   assert.equal((await settled.json()).videoId, VIDEO);
-  assert.equal(posts, 1);
-  assert.equal(listed.length, 1);
-  assert.match(listed[0], /search=Lesson/);
+  assert.equal(state.posts, 1);
+  assert.equal(operations.rows[0].lastErrorCode, 'create_reconciled');
 });
 
-test('V3: Bunny has no video for an uncertain create -> one bounded retry; two candidates -> needs review', async t => {
-  let posts = 0;
-  let items = [];
-  const { create, operations } = await harness(t, { responder: async (url, init) => {
-    if (init.method === 'POST') { posts++; if (posts === 1) throw Error('lost'); return pending(); }
-    if (/\/videos\?/.test(String(url))) return Response.json({ items });
-    return pending();
+test('V3 recovery: created at Bunny but not yet visible in search -> still uncertain, no second create; adopted when it appears', async t => {
+  const { state, responder } = lostCreate(t);
+  const { create, operations } = await harness(t, { responder });
+  await create(request({ ...SCOPE, title: 'Lesson' }));
+  clock(t, 120);
+  const notYet = await create(request({ ...SCOPE, title: 'Lesson' }));
+  assert.equal(notYet.status, 409);
+  assert.equal((await notYet.json()).code, 'create_uncertain');
+  assert.equal(operations.rows[0].status, 'CREATING');
+  // Searches are spaced by the grace delay: an immediate retry does not search again.
+  assert.equal((await (await create(request({ ...SCOPE, title: 'Lesson' }))).json()).code, 'create_uncertain');
+  assert.equal(state.lists, 1);
+  clock(t, 240);
+  state.items = [item(VIDEO, 'Lesson', 1)];
+  assert.equal((await (await create(request({ ...SCOPE, title: 'Lesson' }))).json()).videoId, VIDEO);
+  assert.equal(state.posts, 1, 'never re-created');
+});
+
+test('V3 recovery: nothing found for the whole window -> NEEDS_ATTENTION (no automatic re-create); a late appearance is still adopted', async t => {
+  const { state, responder } = lostCreate(t);
+  const { create, operations } = await harness(t, { responder });
+  await create(request({ ...SCOPE, title: 'Lesson' }));
+  for (const s of [120, 240, 400, 600, 800]) { clock(t, s); await create(request({ ...SCOPE, title: 'Lesson' })); }
+  assert.equal(operations.rows[0].status, 'CREATING');
+  clock(t, 16 * 60);
+  const attention = await create(request({ ...SCOPE, title: 'Lesson' }));
+  assert.equal(attention.status, 409);
+  assert.equal((await attention.json()).code, 'needs_attention');
+  assert.equal(operations.rows[0].status, 'NEEDS_ATTENTION');
+  assert.equal(operations.rows[0].lastErrorCode, 'create_not_found');
+  assert.equal(state.posts, 1, 'no second video was created');
+  // The video shows up 40 minutes later: the next search adopts it.
+  clock(t, 56 * 60);
+  state.items = [item(VIDEO, 'Lesson', 2)];
+  const late = await create(request({ ...SCOPE, title: 'Lesson' }));
+  assert.equal(late.status, 200);
+  assert.equal((await late.json()).videoId, VIDEO);
+  assert.equal(operations.rows[0].status, 'CREATED');
+  assert.equal(state.posts, 1);
+});
+
+test('V3 recovery: a partial or malformed search answer is never read as "not found"', async t => {
+  for (const [label, list] of [
+    ['short page', () => Response.json({ totalItems: 150, items: [item(OTHER, 'Lesson')] })],
+    ['missing total', () => Response.json({ items: [] })],
+    ['malformed item', () => Response.json({ totalItems: 1, items: [{ guid: 'not-a-guid', title: 'Lesson' }] })],
+    ['unreadable', () => new Response('not json', { status: 200 })],
+    ['error status', () => new Response('{}', { status: 500 })],
+  ]) {
+    await t.test(label, async child => {
+      const { state, responder } = lostCreate(child, { list });
+      const { create, operations } = await harness(child, { responder });
+      await create(request({ ...SCOPE, title: 'Lesson' }));
+      clock(child, 16 * 60); // even past the window: an incomplete answer decides nothing
+      const res = await create(request({ ...SCOPE, title: 'Lesson' }));
+      assert.ok([502, 503].includes(res.status), String(res.status));
+      assert.equal(operations.rows[0].status, 'CREATING');
+      assert.equal(state.posts, 1);
+    });
+  }
+});
+
+test('V3 recovery: a listing spread over several pages is read to the end', async t => {
+  const filler = Array.from({ length: 100 }, (_, i) => item(`aaaaaaaa-bbbb-4ccc-8ddd-${String(i).padStart(12, '0')}`, 'Lesson', -3600));
+  const { state, responder } = lostCreate(t, { list: (s, url) => {
+    const page = Number(new URL(url).searchParams.get('page'));
+    return Response.json({ totalItems: 101, items: page === 1 ? filler : [item(VIDEO, 'Lesson', 1)] });
   } });
-  assert.equal((await create(request({ ...SCOPE, title: 'Lesson' }))).status, 500);
-  t.mock.method(Date, 'now', () => (NOW + 120) * 1000);
-  assert.equal((await create(request({ ...SCOPE, title: 'Lesson' }))).status, 200);
-  assert.equal(posts, 2);
-  assert.equal(operations.rows[0].createAttempts, 2);
-  // A different operation whose lost create left TWO matching videos is never guessed.
-  const other = { ...SCOPE, operationId: '22222222-2222-4222-8222-222222222222' };
-  posts = 0;
-  t.mock.method(Date, 'now', () => NOW * 1000);
-  const { create: create2 } = await harness(t, { operations, responder: async (url, init) => {
-    if (init.method === 'POST') { posts++; throw Error('lost'); }
-    if (/\/videos\?/.test(String(url))) return Response.json({ items });
-    return pending();
-  } });
-  assert.equal((await create2(request({ ...other, title: 'Twin' }))).status, 500);
-  items = [OTHER, '33333333-3333-4333-8333-333333333333'].map(guid => ({ guid, title: 'Twin', videoLibraryId: Number(LIBRARY), status: 0, dateUploaded: new Date(NOW * 1000).toISOString() }));
-  t.mock.method(Date, 'now', () => (NOW + 120) * 1000);
-  const review = await create2(request({ ...other, title: 'Twin' }));
-  assert.equal(review.status, 409);
-  assert.equal((await review.json()).code, 'needs_review');
-  assert.equal(posts, 1);
-  assert.equal(operations.rows.find(r => r.operationId === other.operationId).status, 'NEEDS_REVIEW');
+  const { create } = await harness(t, { responder });
+  await create(request({ ...SCOPE, title: 'Lesson' }));
+  clock(t, 120);
+  assert.equal((await (await create(request({ ...SCOPE, title: 'Lesson' }))).json()).videoId, VIDEO, 'old same-title videos are ignored');
+  assert.equal(state.lists, 2);
+});
+
+test('V3 recovery: two possible videos -> NEEDS_ATTENTION, never a guess', async t => {
+  const { state, responder } = lostCreate(t);
+  const { create, operations } = await harness(t, { responder });
+  await create(request({ ...SCOPE, title: 'Lesson' }));
+  clock(t, 120);
+  state.items = [item(VIDEO), item(OTHER)];
+  const res = await create(request({ ...SCOPE, title: 'Lesson' }));
+  assert.equal((await res.json()).code, 'needs_attention');
+  assert.equal(operations.rows[0].status, 'NEEDS_ATTENTION');
+  assert.equal(operations.rows[0].lastErrorCode, 'create_ambiguous');
+  assert.equal(operations.rows[0].videoId, null);
+  assert.equal(state.posts, 1);
+});
+
+test('V3 recovery: a video already owned by another operation is never adopted', async t => {
+  const { state, responder } = lostCreate(t);
+  const { create, operations } = await harness(t, { responder });
+  await operations.create({ data: { operationId: '99999999-9999-4999-8999-999999999999', userId: 'someone-else', libraryId: LIBRARY, purpose: 'lesson', title: 'Lesson', status: 'CREATED', videoId: OTHER } });
+  await create(request({ ...SCOPE, title: 'Lesson' }));
+  clock(t, 120);
+  state.items = [item(OTHER)];
+  assert.equal((await (await create(request({ ...SCOPE, title: 'Lesson' }))).json()).code, 'create_uncertain');
+  assert.equal(operations.rows.find(r => r.operationId === SCOPE.operationId).videoId, null);
+});
+
+test('V3 recovery: two concurrent recovery requests -> one search, one decision', async t => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const { state, responder } = lostCreate(t, { list: async s => { await gate; return listing(s.items); } });
+  const { create } = await harness(t, { responder });
+  await create(request({ ...SCOPE, title: 'Lesson' }));
+  clock(t, 120);
+  state.items = [item(VIDEO)];
+  const first = create(request({ ...SCOPE, title: 'Lesson' }));
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  const second = await create(request({ ...SCOPE, title: 'Lesson' }));
+  // Refused without a second search (the claim also restarted the grace delay).
+  assert.ok(['create_in_progress', 'create_uncertain'].includes((await second.json()).code));
+  release();
+  assert.equal((await (await first).json()).videoId, VIDEO);
+  assert.equal(state.lists, 1);
+  assert.equal(state.posts, 1);
+});
+
+test('V3 recovery: a server restart during the search -> the search is taken again after the grace delay', async t => {
+  const operations = fakeBunnyOperations();
+  // Instance 1: the search hangs forever (the process "dies" mid-reconciliation).
+  const hang = lostCreate(t, { list: () => new Promise(() => {}) });
+  const one = await harness(t, { operations, responder: hang.responder });
+  await one.create(request({ ...SCOPE, title: 'Lesson' }));
+  clock(t, 120);
+  void one.create(request({ ...SCOPE, title: 'Lesson' }));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(operations.rows[0].lastErrorCode, 'reconciling');
+  // Instance 2 (fresh modules, same database), too soon: refused without a second search.
+  const live = lostCreate(t);
+  live.state.items = [item(VIDEO)];
+  const two = await harness(t, { operations, responder: live.responder });
+  assert.equal((await (await two.create(request({ ...SCOPE, title: 'Lesson' }))).json()).code, 'create_uncertain');
+  assert.equal(live.state.lists, 0);
+  clock(t, 240);
+  assert.equal((await (await two.create(request({ ...SCOPE, title: 'Lesson' }))).json()).videoId, VIDEO);
+  assert.equal(hang.state.posts + live.state.posts, 1);
+});
+
+test('V3 recovery: an uncertain 5xx is never retried as a create; a definitive refusal (4xx) is retried, bounded', async t => {
+  const fiveHundred = lostCreate(t, { post: 503 });
+  const a = await harness(t, { responder: fiveHundred.responder });
+  assert.equal((await a.create(request({ ...SCOPE, title: 'Lesson' }))).status, 502);
+  clock(t, 120);
+  assert.equal((await (await a.create(request({ ...SCOPE, title: 'Lesson' }))).json()).code, 'create_uncertain');
+  assert.equal(fiveHundred.state.posts, 1);
+
+  clock(t, 0);
+  const refused = lostCreate(t, { post: n => (n < 3 ? 400 : 'ok') });
+  const b = await harness(t, { responder: refused.responder });
+  const first = await b.create(request({ ...SCOPE, title: 'Lesson' }));
+  assert.equal((await first.json()).code, 'create_rejected');
+  assert.equal((await b.create(request({ ...SCOPE, title: 'Lesson' }))).status, 502);
+  const third = await b.create(request({ ...SCOPE, title: 'Lesson' }));
+  assert.equal(third.status, 200, 'retried without waiting: nothing existed');
+  assert.equal(refused.state.posts, 3);
+  assert.equal(b.operations.rows[0].createAttempts, 3);
+
+  const always = lostCreate(t, { post: 401 });
+  const c = await harness(t, { responder: always.responder });
+  for (let i = 0; i < 3; i++) await c.create(request({ ...SCOPE, title: 'Lesson' }));
+  const exhausted = await c.create(request({ ...SCOPE, title: 'Lesson' }));
+  assert.equal((await exhausted.json()).code, 'needs_attention');
+  assert.equal(c.operations.rows[0].status, 'NEEDS_ATTENTION');
+  assert.equal(always.state.posts, 3);
 });
 
 test('V3: refresh/status keep the operation in step with Bunny (uploaded vs processing vs ready) and report stores the session', async t => {

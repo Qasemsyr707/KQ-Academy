@@ -29,7 +29,7 @@ const LABELS: Record<string, { text: string; tone: 'info' | 'ok' | 'warn' | 'bad
   READY: { text: 'جاهز، لم يُربط بعد', tone: 'warn' },
   LINKED: { text: 'مرتبط بالدرس', tone: 'ok' },
   FAILED: { text: 'فشل', tone: 'bad' },
-  NEEDS_REVIEW: { text: 'يحتاج مراجعة الإدارة', tone: 'bad' },
+  NEEDS_ATTENTION: { text: 'يحتاج قراراً منك أو من الإدارة', tone: 'bad' },
   CANCELLED: { text: 'أُخفي', tone: 'info' },
 };
 const TONES = { info: 'var(--text-3)', ok: 'var(--success, #4caf50)', warn: 'var(--primary)', bad: 'var(--danger)' };
@@ -128,7 +128,7 @@ export function BunnyUploadsPanel({ courseId, onLinked }: { courseId: string; on
                 <p style={{ margin: '0.5rem 0 0', fontSize: '0.85rem' }}>لاستكمال النقل من حيث توقف: افتح نافذة الدرس واختر <strong>نفس الملف</strong>؛ لن يُنشأ فيديو جديد.</p>
               )}
               {item.error && item.status !== 'LINKED' && (
-                <p style={{ margin: '0.5rem 0 0', fontSize: '0.85rem', color: item.status === 'FAILED' || item.status === 'NEEDS_REVIEW' ? 'var(--danger)' : 'var(--text-3)' }}>
+                <p style={{ margin: '0.5rem 0 0', fontSize: '0.85rem', color: item.status === 'FAILED' || item.status === 'NEEDS_ATTENTION' ? 'var(--danger)' : 'var(--text-3)' }}>
                   {item.error.message ?? 'حدث خطأ'} — رمز التشخيص: <bdi dir="ltr">{item.diagnostic}</bdi>
                 </p>
               )}

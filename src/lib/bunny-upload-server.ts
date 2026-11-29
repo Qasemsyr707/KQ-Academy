@@ -4,7 +4,7 @@ import { NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
 import { prisma } from '@/lib/db';
-import { applyBunnyPhase, BunnyOperationError, createOrGetBunnyOperation, operationKey, operationRow, type BunnyPhase, type CreatedCandidate, type LinkIntent } from '@/lib/bunny-upload-operations';
+import { applyBunnyPhase, BunnyOperationError, createOrGetBunnyOperation, CreateRejected, IncompleteSearch, operationKey, operationRow, type BunnyPhase, type CreatedCandidate, type LinkIntent } from '@/lib/bunny-upload-operations';
 import { parseBunnyEmbed } from '@/lib/bunny-embed';
 
 const RESUME_SCOPE = 'kq-academy:bunny-resume:v2:';
@@ -155,22 +155,37 @@ export async function getBunnyVideo(videoId: string): Promise<BunnyVideoInfo> {
  */
 export async function findCreatedVideos(title: string, since: Date): Promise<CreatedCandidate[]> {
   const { libraryId, apiKey } = configuration();
-  const query = new URLSearchParams({ page: '1', itemsPerPage: '100', orderBy: 'date', search: title });
-  const response = await fetch(`${bunnyApiBase()}/library/${libraryId}/videos?${query}`, {
-    headers: { accept: 'application/json', AccessKey: apiKey }, cache: 'no-store', signal: AbortSignal.timeout(20000),
-  });
-  if (!response.ok) throw new BunnyServerError(502, 'تعذر البحث في مكتبة الفيديو', 'bunny_error');
-  const data = await response.json();
-  if (!Array.isArray(data?.items)) throw new BunnyServerError(502, 'تعذر البحث في مكتبة الفيديو', 'bunny_error');
+  const PER_PAGE = 100;
+  const MAX_PAGES = 10;
   const out: CreatedCandidate[] = [];
-  for (const item of data.items) {
-    if (!isBunnyVideoId(item?.guid) || typeof item.title !== 'string' || String(item.videoLibraryId) !== libraryId) continue;
-    // Bunny reports UTC without a zone suffix.
-    const raw = typeof item.dateUploaded === 'string' ? item.dateUploaded : '';
-    const createdAt = new Date(/(?:[zZ]|[+-]\d\d:\d\d)$/.test(raw) ? raw : `${raw}Z`);
-    if (!Number.isNaN(createdAt.getTime()) && createdAt >= since && item.title === title) out.push({ videoId: item.guid.toLowerCase(), title: item.title, createdAt });
+  let seen = 0;
+  // Every page of the search is read (order is not relied on). Any partial or malformed answer throws
+  // IncompleteSearch: "nothing found" is only concluded from a complete, well-formed listing.
+  for (let page = 1; ; page++) {
+    if (page > MAX_PAGES) throw new IncompleteSearch('too many results to decide');
+    const query = new URLSearchParams({ page: String(page), itemsPerPage: String(PER_PAGE), orderBy: 'date', search: title });
+    const response = await fetch(`${bunnyApiBase()}/library/${libraryId}/videos?${query}`, {
+      headers: { accept: 'application/json', AccessKey: apiKey }, cache: 'no-store', signal: AbortSignal.timeout(20000),
+    });
+    if (!response.ok) throw new BunnyServerError(502, 'تعذر البحث في مكتبة الفيديو', 'bunny_error');
+    let data: { items?: unknown; totalItems?: unknown };
+    try { data = await response.json(); } catch { throw new IncompleteSearch('unreadable search answer'); }
+    if (!Array.isArray(data?.items) || !Number.isSafeInteger(data.totalItems) || (data.totalItems as number) < 0) throw new IncompleteSearch('malformed search answer');
+    const total = data.totalItems as number;
+    for (const item of data.items as Record<string, unknown>[]) {
+      const raw = typeof item?.dateUploaded === 'string' ? item.dateUploaded : '';
+      // Bunny reports UTC without a zone suffix.
+      const createdAt = new Date(/(?:[zZ]|[+-]\d\d:\d\d)$/.test(raw) ? raw : `${raw}Z`);
+      if (!isBunnyVideoId(item?.guid) || typeof item.title !== 'string' || String(item.videoLibraryId) !== libraryId || Number.isNaN(createdAt.getTime())) {
+        throw new IncompleteSearch('malformed search item');
+      }
+      if (createdAt >= since && item.title === title) out.push({ videoId: (item.guid as string).toLowerCase(), title: item.title, createdAt });
+    }
+    seen += data.items.length;
+    if (seen >= total) return out;
+    // Bunny said there is more, but this page was short or empty: the listing is not complete.
+    if (data.items.length < PER_PAGE) throw new IncompleteSearch('short page before the end of the listing');
   }
-  return out;
 }
 
 /** Guard writes of Bunny embeds, including manually pasted links. Other supported
@@ -280,7 +295,9 @@ export async function handleBunnyUploadRequest(action: 'create' | 'refresh' | 's
           method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json', AccessKey: apiKey },
           body: JSON.stringify({ title }), cache: 'no-store', signal: AbortSignal.timeout(20000),
         });
-        if (!response.ok) throw new BunnyServerError(502, 'تعذر حسم إنشاء الفيديو؛ أعد نفس عملية الرفع دون إنشاء نسخة أخرى');
+        // A definitive refusal (4xx except 408/429) created nothing; 5xx/408/429 may have created it.
+        if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) throw new CreateRejected(response.status);
+        if (!response.ok) throw new BunnyServerError(502, 'تعذر حسم إنشاء الفيديو؛ أعد نفس عملية الرفع دون إنشاء نسخة أخرى', 'create_uncertain');
         const data = await response.json();
         if (!isBunnyVideoId(data?.guid) || (data.videoLibraryId !== undefined && String(data.videoLibraryId) !== libraryId)) throw new BunnyServerError(502, 'استجابة إنشاء الفيديو غير صالحة');
         return data.guid;

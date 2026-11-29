@@ -15,6 +15,8 @@ function matches(row, where = {}) {
     if (key === 'userId_operationId') { if (row.userId !== cond.userId || row.operationId !== cond.operationId) return false; continue; }
     const value = row[key];
     if (cond !== null && typeof cond === 'object' && !(cond instanceof Date) && typeof cond !== 'bigint') {
+      // Like SQL: a comparison with NULL is never true.
+      if ((value === null || value === undefined) && ['gt', 'lt', 'lte', 'gte'].some(k => k in cond)) return false;
       if ('in' in cond && !cond.in.includes(value)) return false;
       if ('notIn' in cond && cond.notIn.includes(value)) return false;
       if ('not' in cond && (cond.not === null ? value === null || value === undefined : value === cond.not)) return false;
@@ -56,7 +58,7 @@ function fakeBunnyOperations() {
       const row = { id: randomUUID(), courseId: null, fileName: null, fileSize: null, fileType: null, fileFingerprint: null, status: 'CREATING',
         videoId: null, createAttempts: 1, tusUploadUrl: null, tusExpiresAt: null, uploadedBytes: 0n, bunnyStatus: null, linkIntent: null,
         autoLink: false, linkedLessonId: null, linkAttempts: 0, checks: 0, nextCheckAt: null, lastErrorCode: null, lastError: null,
-        createdAt: now, updatedAt: now, uploadedAt: null, readyAt: null, linkedAt: null, ...data };
+        createdAt: now, updatedAt: now, uploadedAt: null, readyAt: null, linkedAt: null, leaseUntil: null, ...data };
       rows.push(row);
       return copy(row);
     },

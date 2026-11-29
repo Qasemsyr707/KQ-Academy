@@ -1638,7 +1638,7 @@ model BunnyUploadOperation {
   fileSize        BigInt?
   fileType        String?
   fileFingerprint String? // digest of file samples + metadata (finds a resumable upload after the browser lost it)
-  status          String    @default("CREATING") // CREATING | CREATED | UPLOADING | UPLOADED | PROCESSING | READY | LINKED | FAILED | NEEDS_REVIEW | CANCELLED
+  status          String    @default("CREATING") // CREATING | CREATED | UPLOADING | UPLOADED | PROCESSING | READY | LINKED | FAILED | NEEDS_ATTENTION | CANCELLED
   videoId         String?   @unique
   createAttempts  Int       @default(1)
   tusUploadUrl    String?
@@ -1658,9 +1658,23 @@ model BunnyUploadOperation {
   uploadedAt      DateTime?
   readyAt         DateTime?
   linkedAt        DateTime?
+  leaseUntil      DateTime? // one worker/webhook processes an operation at a time
 
   @@unique([userId, operationId])
   @@index([userId, courseId, status])
   @@index([status, nextCheckAt])
   @@index([userId, fileFingerprint])
+}
+
+/// Bunny Upload V3: Bunny Stream webhook deliveries already handled (EventId is stable across Bunny retries).
+model BunnyWebhookEvent {
+  eventId    String   @id
+  libraryId  String
+  videoId    String
+  status     Int
+  eventAt    DateTime
+  receivedAt DateTime @default(now())
+  outcome    String // queued | stale | unknown_video | ignored
+
+  @@index([receivedAt])
 }

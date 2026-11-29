@@ -95,7 +95,7 @@ const fileFingerprints = new WeakMap<File, Promise<string>>();
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** Codes the server may send whose Arabic message is more precise than the generic one by status. */
-const SERVER_MESSAGES = new Set(['create_uncertain', 'create_in_progress', 'needs_review', 'operation_mismatch', 'operation_cancelled',
+const SERVER_MESSAGES = new Set(['create_uncertain', 'create_in_progress', 'needs_attention', 'search_incomplete', 'create_rejected', 'operation_mismatch', 'operation_cancelled',
   'file_too_large', 'unsupported_type', 'invalid_link', 'service_unavailable', 'bunny_unreachable']);
 
 export class BunnyUploadError extends Error {

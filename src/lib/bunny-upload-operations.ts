@@ -19,7 +19,7 @@ import { prisma } from '@/lib/db';
  */
 
 export type UploadPurpose = 'lesson' | 'preview' | 'short';
-export type OperationStatus = 'CREATING' | 'CREATED' | 'UPLOADING' | 'UPLOADED' | 'PROCESSING' | 'READY' | 'LINKED' | 'FAILED' | 'NEEDS_REVIEW' | 'CANCELLED';
+export type OperationStatus = 'CREATING' | 'CREATED' | 'UPLOADING' | 'UPLOADED' | 'PROCESSING' | 'READY' | 'LINKED' | 'FAILED' | 'NEEDS_ATTENTION' | 'CANCELLED';
 /** Bunny's own phases (status 0 / 1 / 2,3,7,8 / 4 / 5,6). */
 export type BunnyPhase = 'created' | 'uploaded' | 'processing' | 'ready' | 'failed';
 
@@ -47,8 +47,20 @@ export class BunnyOperationError extends Error {
 
 /** A create whose outcome is unknown is left alone this long before Bunny is searched for it. */
 export const CREATE_GRACE_MS = 90_000;
-/** At most this many Bunny creates for one operation, ever (each one only after Bunny showed no video). */
+/** At most this many Bunny creates for one operation, ever — a retry only after Bunny REJECTED the previous one. */
 export const MAX_CREATE_ATTEMPTS = 3;
+/** How long an uncertain create keeps being searched for before a person has to decide (NEEDS_ATTENTION). */
+export const RECONCILE_WINDOW_MS = 15 * 60_000;
+
+/**
+ * Bunny answered the create with a definitive refusal (4xx other than 408/429): no video was created, so
+ * creating again is safe. Every other failure (no answer, timeout, 5xx, 408, 429) is UNCERTAIN.
+ */
+export class CreateRejected extends BunnyOperationError {
+  constructor(public readonly upstreamStatus: number) { super(502, 'رفضت خدمة الفيديو إنشاء الفيديو؛ أعد المحاولة', 'create_rejected'); }
+}
+/** The Bunny search answer was partial or malformed: no decision may be taken on it. */
+export class IncompleteSearch extends Error {}
 const ACTIVE: OperationStatus[] = ['CREATED', 'UPLOADING', 'UPLOADED', 'PROCESSING', 'READY'];
 const SETTLED: OperationStatus[] = ['LINKED', 'CANCELLED'];
 
@@ -102,15 +114,19 @@ function sameOperation(row: Row, operation: BunnyOperation) {
     && row.purpose === operation.purpose && (row.title === '' || row.title === operation.title);
 }
 
+type FindCreated = (title: string, since: Date) => Promise<CreatedCandidate[]>;
+const ATTENTION_MESSAGE = 'تعذر التأكد هل أُنشئ الفيديو لدى Bunny؛ لم يُنشأ فيديو ثانٍ تلقائياً. أخفِ هذه العملية وابدأ رفعاً جديداً، أو راجع مكتبة الفيديو';
+
 /**
- * Exactly one Bunny video per operation, across retries, concurrent requests, workers and redeploys.
- * `findCreated` lists Bunny videos with this title created after a moment (used only to settle an
- * uncertain create); without it an uncertain create stays refused.
+ * One Bunny video per operation as far as the platform can prove it, across retries, concurrent requests,
+ * workers and redeploys. Bunny's create API has no idempotency key, so exactly-once AT BUNNY is not
+ * guaranteed: when the platform cannot tell whether a create happened, it never creates again on its
+ * own — it searches, adopts a single match, and otherwise asks a person (NEEDS_ATTENTION).
  */
 export async function createOrGetBunnyOperation(
   operation: BunnyOperation,
   createVideo: () => Promise<string>,
-  findCreated?: (title: string, since: Date) => Promise<CreatedCandidate[]>,
+  findCreated?: FindCreated,
 ): Promise<{ videoId: string; created: boolean }> {
   if (!/^[0-9a-f-]{36}$/i.test(operation.operationId)) throw new BunnyOperationError(400, 'Invalid operation ID', 'invalid_operation');
   const key = operationKey(operation.userId, operation.operationId);
@@ -136,49 +152,98 @@ export async function createOrGetBunnyOperation(
   if (!claimed) {
     if (!sameOperation(row, operation)) throw new BunnyOperationError(409, 'معرّف عملية الرفع مرتبط بملف أو كورس آخر', 'operation_mismatch');
     if (row.videoId) return { videoId: row.videoId, created: false };
-    if (row.status === 'NEEDS_REVIEW') throw new BunnyOperationError(409, 'عملية الرفع تحتاج مراجعة من الإدارة قبل المتابعة؛ لم يُنشأ فيديو مكرر', 'needs_review');
     if (row.status === 'CANCELLED') throw new BunnyOperationError(409, 'أُلغيت عملية الرفع هذه؛ ابدأ رفعاً جديداً', 'operation_cancelled');
-    if (Date.now() - row.updatedAt.getTime() < CREATE_GRACE_MS || !findCreated) {
-      throw new BunnyOperationError(409, 'نتيجة إنشاء الفيديو لم تُحسم بعد؛ أعد نفس العملية بعد دقيقتين دون إنشاء فيديو مكرر', 'create_uncertain');
+    if (row.status === 'CREATING' && row.lastErrorCode === 'create_rejected') {
+      // Bunny refused the previous create: nothing exists, a bounded retry is safe. One request at a time.
+      if (row.createAttempts >= MAX_CREATE_ATTEMPTS) {
+        await prisma.bunnyUploadOperation.update({ where: { id: row.id }, data: { status: 'NEEDS_ATTENTION', lastErrorCode: 'create_attempts_exhausted' } });
+        throw new BunnyOperationError(409, 'رفضت خدمة الفيديو إنشاء الفيديو عدة مرات؛ راجع إعدادات Bunny أو الدعم', 'needs_attention');
+      }
+      const retry = await prisma.bunnyUploadOperation.updateMany({
+        where: { id: row.id, status: 'CREATING', videoId: null, lastErrorCode: 'create_rejected', updatedAt: row.updatedAt },
+        data: { createAttempts: { increment: 1 }, lastErrorCode: 'creating' },
+      });
+      if (retry.count !== 1) throw new BunnyOperationError(409, 'عملية الرفع قيد الإنشاء؛ أعد المحاولة بعد لحظات', 'create_in_progress');
+    } else {
+      // Unknown outcome (or a V2 operation imported without its result): search, never create again.
+      return { videoId: await reconcileUncertainCreate(row, findCreated), created: false };
     }
-    // One reconciliation at a time: the conditional update succeeds for exactly one request.
-    const claim = await prisma.bunnyUploadOperation.updateMany({
-      where: { id: row.id, status: 'CREATING', videoId: null, updatedAt: row.updatedAt },
-      data: { lastErrorCode: 'reconciling' },
-    });
-    if (claim.count !== 1) throw new BunnyOperationError(409, 'جاري التحقق من نتيجة إنشاء الفيديو؛ أعد المحاولة بعد لحظات', 'create_in_progress');
-    let candidates: CreatedCandidate[];
-    try {
-      const since = new Date(row.createdAt.getTime() - 60_000);
-      const found = (await findCreated(row.title, since)).filter(c => c.title === row!.title && c.createdAt >= since);
-      const owned = found.length ? await prisma.bunnyUploadOperation.findMany({ where: { videoId: { in: found.map(c => c.videoId) } }, select: { videoId: true } }) : [];
-      const taken = new Set(owned.map(o => o.videoId));
-      candidates = found.filter(c => !taken.has(c.videoId));
-    } catch {
-      await prisma.bunnyUploadOperation.update({ where: { id: row.id }, data: { lastErrorCode: 'create_uncertain' } });
-      throw new BunnyOperationError(503, 'تعذر التحقق من نتيجة إنشاء الفيديو لدى Bunny؛ أعد المحاولة لاحقاً دون إنشاء فيديو مكرر', 'bunny_unreachable');
-    }
-    if (candidates.length === 1) {
-      await prisma.bunnyUploadOperation.update({ where: { id: row.id }, data: { videoId: candidates[0].videoId, status: 'CREATED', lastErrorCode: 'create_reconciled', lastError: null } });
-      return { videoId: candidates[0].videoId, created: false };
-    }
-    if (candidates.length > 1 || row.createAttempts >= MAX_CREATE_ATTEMPTS) {
-      await prisma.bunnyUploadOperation.update({ where: { id: row.id }, data: { status: 'NEEDS_REVIEW', lastErrorCode: candidates.length > 1 ? 'create_ambiguous' : 'create_attempts_exhausted' } });
-      throw new BunnyOperationError(409, 'عملية الرفع تحتاج مراجعة من الإدارة قبل المتابعة؛ لم يُنشأ فيديو مكرر', 'needs_review');
-    }
-    // Bunny has no video for this operation: the earlier create never happened. Retry it (bounded).
-    await prisma.bunnyUploadOperation.update({ where: { id: row.id }, data: { createAttempts: { increment: 1 }, lastErrorCode: null } });
   }
 
   let videoId: string;
   try { videoId = await createVideo(); }
   catch (error) {
-    // Outcome unknown: the row stays CREATING (no automatic second create; reconciliation decides later).
-    await prisma.bunnyUploadOperation.update({ where: { id: row.id }, data: { lastErrorCode: 'create_uncertain', lastError: 'Bunny create response not received' } }).catch(() => {});
+    const rejected = error instanceof CreateRejected;
+    // A refusal can be retried; any other failure leaves the outcome unknown (reconciliation decides).
+    await prisma.bunnyUploadOperation.update({ where: { id: row.id }, data: rejected
+      ? { lastErrorCode: 'create_rejected', lastError: `Bunny refused the create (HTTP ${(error as CreateRejected).upstreamStatus})` }
+      : { lastErrorCode: 'create_uncertain', lastError: 'Bunny create response not received' } }).catch(() => {});
     throw error;
   }
   await prisma.bunnyUploadOperation.update({ where: { id: row.id }, data: { videoId, status: 'CREATED', lastErrorCode: null, lastError: null } });
   return { videoId, created: true };
+}
+
+/**
+ * Settles a create whose outcome is unknown, by searching Bunny — at most one search at a time per
+ * operation, at least CREATE_GRACE_MS apart (a search interrupted by a crash is retaken after that delay):
+ *  - exactly one unclaimed video with this title created after the claim -> adopted;
+ *  - several -> NEEDS_ATTENTION (never guessed);
+ *  - none (yet) -> still uncertain; after RECONCILE_WINDOW_MS -> NEEDS_ATTENTION, and a video that shows
+ *    up later is still adopted by a later search;
+ *  - partial/malformed search answer or Bunny unreachable -> no decision.
+ * Never creates a video. Returns the adopted video id or throws a BunnyOperationError.
+ */
+export async function reconcileUncertainCreate(row: Row, findCreated?: FindCreated): Promise<string> {
+  if (row.videoId) return row.videoId;
+  const attention = row.status === 'NEEDS_ATTENTION';
+  if (attention && row.lastErrorCode !== 'create_not_found') throw new BunnyOperationError(409, ATTENTION_MESSAGE, 'needs_attention');
+  if (!attention && row.status !== 'CREATING') throw new BunnyOperationError(409, 'حالة عملية الرفع لا تسمح بالتحقق', 'conflict');
+  if (!findCreated || Date.now() - row.updatedAt.getTime() < CREATE_GRACE_MS) {
+    if (attention) throw new BunnyOperationError(409, ATTENTION_MESSAGE, 'needs_attention');
+    throw new BunnyOperationError(409, 'نتيجة إنشاء الفيديو لم تُحسم بعد؛ أعد نفس العملية بعد دقيقتين دون إنشاء فيديو مكرر', 'create_uncertain');
+  }
+  // The claim: exactly one request wins the conditional update (it also restarts the grace delay).
+  const claim = await prisma.bunnyUploadOperation.updateMany({
+    where: { id: row.id, status: row.status, videoId: null, updatedAt: row.updatedAt },
+    data: { lastErrorCode: attention ? 'create_not_found' : 'reconciling' },
+  });
+  if (claim.count !== 1) throw new BunnyOperationError(409, 'جاري التحقق من نتيجة إنشاء الفيديو؛ أعد المحاولة بعد لحظات', 'create_in_progress');
+  let candidates: CreatedCandidate[];
+  try {
+    const since = new Date(row.createdAt.getTime() - 60_000);
+    const found = (await findCreated(row.title, since)).filter(c => c.title === row.title && c.createdAt >= since);
+    const owned = found.length ? await prisma.bunnyUploadOperation.findMany({ where: { videoId: { in: found.map(c => c.videoId) } }, select: { videoId: true } }) : [];
+    const taken = new Set(owned.map(o => o.videoId));
+    candidates = found.filter(c => !taken.has(c.videoId));
+  } catch (error) {
+    await prisma.bunnyUploadOperation.update({ where: { id: row.id }, data: { lastErrorCode: attention ? 'create_not_found' : 'create_uncertain' } }).catch(() => {});
+    if (attention) throw new BunnyOperationError(409, ATTENTION_MESSAGE, 'needs_attention');
+    const partial = error instanceof IncompleteSearch;
+    throw new BunnyOperationError(503, partial
+      ? 'نتيجة البحث في مكتبة الفيديو غير مكتملة؛ لم يُتخذ قرار ولم يُنشأ فيديو مكرر. أعد المحاولة لاحقاً'
+      : 'تعذر التحقق من نتيجة إنشاء الفيديو لدى Bunny؛ أعد المحاولة لاحقاً دون إنشاء فيديو مكرر', partial ? 'search_incomplete' : 'bunny_unreachable');
+  }
+  if (candidates.length === 1) {
+    try {
+      await prisma.bunnyUploadOperation.update({ where: { id: row.id }, data: { videoId: candidates[0].videoId, status: 'CREATED', lastErrorCode: 'create_reconciled', lastError: null } });
+    } catch (error) {
+      // Another operation adopted the same video at the same moment (unique videoId): no decision here.
+      if ((error as { code?: string })?.code === 'P2002') throw new BunnyOperationError(409, 'جاري التحقق من نتيجة إنشاء الفيديو؛ أعد المحاولة بعد لحظات', 'create_in_progress');
+      throw error;
+    }
+    return candidates[0].videoId;
+  }
+  if (candidates.length > 1) {
+    await prisma.bunnyUploadOperation.update({ where: { id: row.id }, data: { status: 'NEEDS_ATTENTION', lastErrorCode: 'create_ambiguous', lastError: `${candidates.length} candidate videos` } });
+    throw new BunnyOperationError(409, ATTENTION_MESSAGE, 'needs_attention');
+  }
+  if (attention || Date.now() - row.createdAt.getTime() >= RECONCILE_WINDOW_MS) {
+    await prisma.bunnyUploadOperation.update({ where: { id: row.id }, data: { status: 'NEEDS_ATTENTION', lastErrorCode: 'create_not_found', lastError: 'No matching video found at Bunny' } });
+    throw new BunnyOperationError(409, ATTENTION_MESSAGE, 'needs_attention');
+  }
+  await prisma.bunnyUploadOperation.update({ where: { id: row.id }, data: { lastErrorCode: 'create_uncertain' } });
+  throw new BunnyOperationError(409, 'لم يظهر الفيديو في مكتبة Bunny بعد؛ تتحقق المنصة مجدداً دون إنشاء فيديو مكرر. أعد المحاولة بعد دقيقتين', 'create_uncertain');
 }
 
 /** The row for an operation proven by a resume token. Operations started before V3 get one on first use. */
@@ -210,7 +275,7 @@ export async function applyBunnyPhase(rowId: string, phase: BunnyPhase, bunnySta
   const order: OperationStatus[] = ['CREATING', 'CREATED', 'UPLOADING', 'UPLOADED', 'PROCESSING', 'READY'];
   const target: OperationStatus = phase === 'ready' ? 'READY' : phase === 'failed' ? 'FAILED' : phase === 'processing' ? 'PROCESSING'
     : phase === 'uploaded' ? 'UPLOADED' : (row.status === 'UPLOADING' ? 'UPLOADING' : 'CREATED');
-  const forward = target === 'FAILED' || order.indexOf(target) >= order.indexOf(row.status as OperationStatus) || row.status === 'FAILED' || row.status === 'NEEDS_REVIEW';
+  const forward = target === 'FAILED' || order.indexOf(target) >= order.indexOf(row.status as OperationStatus) || row.status === 'FAILED' || row.status === 'NEEDS_ATTENTION';
   const status = forward ? target : row.status;
   const waiting = status === 'UPLOADED' || status === 'PROCESSING';
   return prisma.bunnyUploadOperation.update({ where: { id: row.id }, data: {

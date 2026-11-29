@@ -15,7 +15,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createHash, randomBytes, randomUUID } = require('node:crypto');
+const { createHash, createHmac, randomBytes, randomUUID } = require('node:crypto');
 const test = require('node:test');
 const tus = require('tus-js-client');
 const { testDatabaseUrl, createIsolatedSchema } = require('./helpers/security-postgres.cjs');
@@ -32,9 +32,9 @@ test('Bunny Upload V3 end to end (simulator + PostgreSQL)', { skip, timeout: 600
   const sim = await startBunnySimulator({ libraryId: '424242', apiKey: API_KEY, processingPolls: 1 });
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kq-bunny-v3-'));
   const saved = {};
-  for (const key of ['BUNNY_API_BASE_URL', 'BUNNY_LIBRARY_ID', 'BUNNY_API_KEY', 'BUNNY_UPLOAD_STATE_DIR', 'BUNNY_WORKER_SECRET', 'BUNNY_WEBHOOK_TOKEN', 'BUNNY_MAX_UPLOAD_BYTES']) saved[key] = process.env[key];
+  for (const key of ['BUNNY_API_BASE_URL', 'BUNNY_LIBRARY_ID', 'BUNNY_API_KEY', 'BUNNY_UPLOAD_STATE_DIR', 'BUNNY_WORKER_SECRET', 'BUNNY_WEBHOOK_TOKEN', 'BUNNY_STREAM_READONLY_API_KEY', 'BUNNY_MAX_UPLOAD_BYTES']) saved[key] = process.env[key];
   Object.assign(process.env, { BUNNY_API_BASE_URL: sim.origin, BUNNY_LIBRARY_ID: sim.libraryId, BUNNY_API_KEY: API_KEY, BUNNY_UPLOAD_STATE_DIR: stateDir,
-    BUNNY_WORKER_SECRET: 'w'.repeat(40), BUNNY_WEBHOOK_TOKEN: 'hook-token-0123456789' });
+    BUNNY_WORKER_SECRET: 'w'.repeat(40), BUNNY_WEBHOOK_TOKEN: 'hook-token-0123456789', BUNNY_STREAM_READONLY_API_KEY: 'simulated-read-only-key-0123456789' });
   delete process.env.BUNNY_MAX_UPLOAD_BYTES;
   const realFetch = globalThis.fetch;
   const realNow = Date.now;
@@ -287,7 +287,7 @@ test('Bunny Upload V3 end to end (simulator + PostgreSQL)', { skip, timeout: 600
     assert.equal(sim.stats.creates, creates + 1);
   });
 
-  await t.test('lost create response: refused at first, then settled from Bunny (adopted), never created twice', async () => {
+  await t.test('lost create response: refused at first, then adopted from Bunny; a 4xx refusal is retried; an uncertain 5xx is never re-created (NEEDS_ATTENTION)', async () => {
     const operationId = randomUUID();
     const body = { operationId, courseId: 'v3_c1', purpose: 'lesson', title: 'Lost response ' + operationId.slice(0, 6), file: fileInfo };
     sim.control.dropNextCreates = 1;
@@ -304,15 +304,86 @@ test('Bunny Upload V3 end to end (simulator + PostgreSQL)', { skip, timeout: 600
       assert.equal(settled.status, 200);
       assert.equal(sim.stats.creates, creates + 1);
       assert.equal(sim.videos.get(settled.body.videoId).title, body.title);
-      // Bunny refused (nothing created): after the grace period, exactly one more create.
-      const other = { ...body, operationId: randomUUID(), title: 'Refused ' + randomUUID().slice(0, 6) };
-      sim.control.failNextCreates = 1;
+      // Bunny refused (4xx: nothing created): retried at once, one more video only.
       Date.now = realNow;
-      assert.equal((await api('bunny/create-video', other)).status, 502);
-      Date.now = () => realNow() + 120_000;
+      const other = { ...body, operationId: randomUUID(), title: 'Refused ' + randomUUID().slice(0, 6) };
+      sim.control.failNextCreates = 1; sim.control.failCreateStatus = 400;
+      const refused = await api('bunny/create-video', other);
+      assert.equal(refused.body.code, 'create_rejected');
       assert.equal((await api('bunny/create-video', other)).status, 200);
       assert.equal(sim.stats.creates, creates + 2);
-    } finally { Date.now = realNow; }
+      // Bunny answered 503 (it MAY have created it, and nothing shows up): never re-created; after the
+      // search window a person decides (NEEDS_ATTENTION).
+      const unsure = { ...body, operationId: randomUUID(), title: 'Unsure ' + randomUUID().slice(0, 6) };
+      sim.control.failNextCreates = 1; sim.control.failCreateStatus = 503;
+      assert.equal((await api('bunny/create-video', unsure)).status, 502);
+      for (const minutes of [2, 5, 9, 16]) {
+        Date.now = () => realNow() + minutes * 60_000;
+        await api('bunny/create-video', unsure);
+      }
+      const attention = await api('bunny/create-video', unsure);
+      assert.equal(attention.body.code, 'needs_attention');
+      assert.equal((await prisma.bunnyUploadOperation.findFirst({ where: { operationId: unsure.operationId } })).status, 'NEEDS_ATTENTION');
+      assert.equal(sim.stats.creates, creates + 2, 'no silent duplicate');
+    } finally { Date.now = realNow; sim.control.failCreateStatus = 500; }
+  });
+
+  await t.test('the worker settles a lost create by itself (instructor gone), with one search per grace period', async () => {
+    const operationId = randomUUID();
+    const body = { operationId, courseId: 'v3_c1', purpose: 'lesson', title: 'Worker settles ' + operationId.slice(0, 6), file: fileInfo };
+    sim.control.dropNextCreates = 1;
+    const creates = sim.stats.creates;
+    assert.equal((await api('bunny/create-video', body)).status, 500);
+    const worker = app.routes['internal/bunny/run'];
+    const tick = async () => (await worker(new Request('http://x/api/internal/bunny/run', { method: 'POST', headers: { authorization: `Bearer ${'w'.repeat(40)}` } }))).json();
+    const lists = sim.stats.lists ?? 0;
+    assert.equal((await tick()).reconciled, 0, 'inside the grace delay nothing is searched');
+    assert.equal(sim.stats.lists ?? 0, lists);
+    Date.now = () => realNow() + 120_000;
+    try { await tick(); } finally { Date.now = realNow; }
+    const row = await prisma.bunnyUploadOperation.findFirst({ where: { operationId } });
+    assert.equal(row.status, 'CREATED');
+    assert.equal(sim.videos.get(row.videoId).title, body.title);
+    assert.equal(sim.stats.creates, creates + 1);
+  });
+
+  await t.test('worker: no parallel processing of one operation, stalled scheduler catches up, no re-upload, no unapproved lesson change', async () => {
+    const worker = app.routes['internal/bunny/run'];
+    const tick = async () => (await worker(new Request('http://x/api/internal/bunny/run', { method: 'POST', headers: { authorization: `Bearer ${'w'.repeat(40)}` } }))).json();
+    // Configuration and access.
+    for (const [secret, auth, status] of [['', `Bearer ${'w'.repeat(40)}`, 503], ['short', 'Bearer short', 503], ['w'.repeat(40), '', 401], ['w'.repeat(40), `Bearer ${'x'.repeat(40)}`, 401]]) {
+      process.env.BUNNY_WORKER_SECRET = secret;
+      assert.equal((await worker(new Request('http://x/api/internal/bunny/run', { method: 'POST', headers: auth ? { authorization: auth } : {} }))).status, status, `${secret.length}/${auth.length}`);
+    }
+    process.env.BUNNY_WORKER_SECRET = 'w'.repeat(40);
+    // An operation whose transfer finished two days ago, while the scheduler was stopped.
+    const operationId = randomUUID();
+    const made = await api('bunny/create-video', { operationId, courseId: 'v3_c1', purpose: 'lesson', title: 'Stalled', file: fileInfo, link: { kind: 'lesson-update', lessonId: 'v3_l_youtube' } });
+    const videoId = made.body.videoId;
+    sim.videos.get(videoId).status = 3;
+    await prisma.bunnyUploadOperation.update({ where: { videoId }, data: { status: 'UPLOADED', nextCheckAt: new Date(Date.now() - 2 * 86400_000) } });
+    const tus = { creates: sim.stats.tusCreates, patches: sim.stats.patches };
+    // Two overlapping ticks while Bunny answers slowly: the operation is read at Bunny once.
+    sim.control.getDelayMs = 400;
+    const [a, b] = await Promise.all([tick(), tick()]);
+    sim.control.getDelayMs = 0;
+    assert.equal(sim.videos.get(videoId).gets, 1, JSON.stringify([a, b]));
+    assert.equal((await opRow(videoId)).status, 'PROCESSING');
+    assert.equal((await opRow(videoId)).leaseUntil, null, 'lease released');
+    // Ready, but the instructor did NOT ask for automatic linking: the lesson keeps its video.
+    sim.videos.get(videoId).status = 4;
+    Date.now = () => realNow() + 30 * 60_000;
+    try { await tick(); await tick(); } finally { Date.now = realNow; }
+    assert.equal((await opRow(videoId)).status, 'READY');
+    assert.equal((await prisma.lesson.findUnique({ where: { id: 'v3_l_youtube' } })).videoUrl, EXISTING[1].videoUrl);
+    assert.deepEqual({ creates: sim.stats.tusCreates, patches: sim.stats.patches }, tus, 'the worker never uploads');
+    // A lease left by a crashed worker expires and the operation is processed again.
+    await prisma.bunnyUploadOperation.update({ where: { videoId }, data: { status: 'PROCESSING', leaseUntil: new Date(Date.now() + 60_000), nextCheckAt: new Date(Date.now() - 1000) } });
+    assert.equal((await tick()).busy, 1);
+    Date.now = () => realNow() + 3 * 60_000;
+    try { await tick(); } finally { Date.now = realNow; }
+    assert.equal((await opRow(videoId)).status, 'READY');
+    await api(`bunny/operations/${operationId}`, { action: 'dismiss' });
   });
 
   await t.test('delayed processing: the instructor leaves; the worker follows Bunny and links the lesson; no early change', async () => {
@@ -405,22 +476,66 @@ test('Bunny Upload V3 end to end (simulator + PostgreSQL)', { skip, timeout: 600
     await prisma.user.update({ where: { id: T2.id }, data: { isBanned: false } });
   });
 
-  await t.test('webhook is a hint only: token required, unknown videos (e.g. class recordings) ignored, state re-read from Bunny', async () => {
+  await t.test('webhook (Bunny v1 signature): HMAC-SHA256 of the raw body, EventId once, stale ignored, state re-read from Bunny', async () => {
     const hook = app.routes['bunny/webhook'];
-    const send = (token, payload) => hook(new Request(`http://x/api/bunny/webhook${token ? `?token=${token}` : ''}`, { method: 'POST', body: JSON.stringify(payload) }));
+    const RO_KEY = process.env.BUNNY_STREAM_READONLY_API_KEY;
+    const sign = (raw, key = RO_KEY) => createHmac('sha256', key).update(raw).digest('hex');
+    const post = (raw, headers = {}, query = '?token=hook-token-0123456789') => hook(new Request(`http://x/api/bunny/webhook${query}`, { method: 'POST', body: raw,
+      headers: { 'content-type': 'application/json', 'x-bunnystream-signature-version': 'v1', 'x-bunnystream-signature-algorithm': 'hmac-sha256', 'x-bunnystream-signature': sign(raw), ...headers } }));
+    const event = (videoId, extra = {}) => JSON.stringify({ IsLiveStreamWebhook: false, VideoLibraryId: 424242, VideoGuid: videoId, Status: 3, EventId: randomUUID(), Timestamp: new Date().toISOString(), ...extra });
+    const settle = async (videoId, status) => { for (let i = 0; i < 100 && (await opRow(videoId)).status !== status; i++) await new Promise(r => setTimeout(r, 20)); return (await opRow(videoId)).status; };
+
     const operationId = randomUUID();
-    const created = await api('bunny/create-video', { operationId, courseId: 'v3_c1', purpose: 'lesson', title: 'Hook', file: fileInfo });
-    const videoId = created.body.videoId;
-    await prisma.bunnyUploadOperation.update({ where: { videoId }, data: { status: 'PROCESSING', updatedAt: new Date(Date.now() - 60_000) } });
+    const videoId = (await api('bunny/create-video', { operationId, courseId: 'v3_c1', purpose: 'lesson', title: 'Hook', file: fileInfo })).body.videoId;
+    await prisma.bunnyUploadOperation.update({ where: { videoId }, data: { status: 'PROCESSING' } });
     sim.videos.get(videoId).status = 4;
-    assert.equal((await send('wrong', { VideoLibraryId: 424242, VideoGuid: videoId, Status: 3 })).status, 401);
+    const raw = event(videoId);
+    // Refused: no signature, wrong key, a re-serialized body, wrong version/algorithm, a valid URL token alone.
+    assert.equal((await post(raw, { 'x-bunnystream-signature': '' })).status, 401);
+    assert.equal((await post(raw, { 'x-bunnystream-signature': sign(raw, 'another-key') })).status, 401);
+    assert.equal((await post(JSON.stringify(JSON.parse(raw), null, 2), { 'x-bunnystream-signature': sign(raw) })).status, 401);
+    assert.equal((await post(raw, { 'x-bunnystream-signature-version': 'v2' })).status, 401);
+    assert.equal((await post(raw, { 'x-bunnystream-signature-algorithm': 'hmac-sha1' })).status, 401);
+    assert.equal((await post(raw, { 'x-bunnystream-signature': sign(raw).toUpperCase() })).status, 401);
+    assert.equal((await post(raw, {}, '?token=wrong')).status, 401, 'the optional URL token is checked too');
     assert.equal((await opRow(videoId)).status, 'PROCESSING');
-    // A forged "Status: 5" cannot fail the upload: the state comes from Bunny's API (ready).
-    assert.equal((await send('hook-token-0123456789', { VideoLibraryId: 424242, VideoGuid: videoId, Status: 5 })).status, 200);
+    assert.equal(await prisma.bunnyWebhookEvent.count(), 0);
+    // Accepted: the webhook's Status (3 = "finished" in webhook numbering) is not applied as such; the
+    // state is re-read from the API (4 = ready there).
+    const ok = await post(raw);
+    assert.equal(ok.status, 200);
+    assert.equal(await settle(videoId, 'READY'), 'READY');
+    // Redelivery of the same EventId: acknowledged, nothing done again.
+    const gets = sim.videos.get(videoId).gets;
+    const again = await post(raw);
+    assert.equal((await again.json()).duplicate, true);
+    assert.equal(sim.videos.get(videoId).gets, gets);
+    // A forged-looking but correctly signed "Failed" (5) cannot fail a ready upload: Bunny's API says ready.
+    await post(event(videoId, { Status: 5 }));
+    await new Promise(r => setTimeout(r, 100));
     assert.equal((await opRow(videoId)).status, 'READY');
-    const unknown = await send('hook-token-0123456789', { VideoLibraryId: 424242, VideoGuid: EXISTING_BUNNY.split('/').pop(), Status: 4 });
-    assert.equal(unknown.status, 200);
+    // Stale event (2 days old): recorded, no action.
+    await prisma.bunnyUploadOperation.update({ where: { videoId }, data: { status: 'PROCESSING' } });
+    const staleId = randomUUID();
+    await post(event(videoId, { EventId: staleId, Timestamp: new Date(Date.now() - 2 * 86400_000).toISOString() }));
+    assert.equal((await prisma.bunnyWebhookEvent.findUnique({ where: { eventId: staleId } })).outcome, 'stale');
+    await new Promise(r => setTimeout(r, 100));
+    assert.equal((await opRow(videoId)).status, 'PROCESSING');
+    // Another library, a live-stream webhook, an unknown video (e.g. a class recording): acknowledged, ignored.
+    assert.equal((await (await post(event(videoId, { VideoLibraryId: 999 }))).json()).ignored, 'library');
+    assert.equal((await (await post(event(videoId, { IsLiveStreamWebhook: true }))).json()).ignored, 'live');
+    const unknownId = randomUUID();
+    await post(event(EXISTING_BUNNY.split('/').pop(), { EventId: unknownId }));
+    assert.equal((await prisma.bunnyWebhookEvent.findUnique({ where: { eventId: unknownId } })).outcome, 'unknown_video');
     assert.equal(await prisma.bunnyUploadOperation.count({ where: { videoId: EXISTING_BUNNY.split('/').pop() } }), 0);
+    // Malformed (signed) body and oversized body.
+    assert.equal((await post('{"VideoGuid":"x"}')).status, 400);
+    assert.equal((await post('x'.repeat(20000))).status, 413);
+    // Not configured: refused (Bunny retries 5xx), never accepted unsigned.
+    process.env.BUNNY_STREAM_READONLY_API_KEY = '';
+    assert.equal((await post(event(videoId))).status, 503);
+    process.env.BUNNY_STREAM_READONLY_API_KEY = RO_KEY;
+    await prisma.bunnyUploadOperation.update({ where: { videoId }, data: { status: 'READY' } });
   });
 
   await t.test('dismiss hides an operation and never deletes at Bunny; nothing leaks the key; existing links unchanged', async () => {
@@ -431,6 +546,8 @@ test('Bunny Upload V3 end to end (simulator + PostgreSQL)', { skip, timeout: 600
     const rows = await prisma.bunnyUploadOperation.findMany();
     const everything = JSON.stringify(rows, (_k, v) => (typeof v === 'bigint' ? String(v) : v)) + bodies.join('\n') + JSON.stringify(reports) + [...storage.values()].join('\n');
     assert.ok(!everything.includes(API_KEY), 'the Bunny API key never leaves the server');
+    assert.ok(!everything.includes('simulated-read-only-key-0123456789'), 'nor the webhook signing key');
+    assert.ok(!everything.includes('w'.repeat(40)), 'nor the worker secret');
     for (const lesson of EXISTING.slice(0, 2)) assert.equal((await prisma.lesson.findUnique({ where: { id: lesson.id } })).videoUrl, lesson.videoUrl);
   });
 });

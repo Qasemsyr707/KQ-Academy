@@ -23,7 +23,9 @@ function startBunnySimulator({ libraryId = '123456', apiKey = 'simulated-api-key
     failProcessing: false,
     uploadedPolls: 0,            // GET video polls that still report status 1 (uploaded, encoding not started)
     dropNextCreates: 0,          // create the video, then destroy the connection (lost create response)
-    failNextCreates: 0,          // answer 500 WITHOUT creating anything
+    failNextCreates: 0,          // answer failCreateStatus WITHOUT creating anything
+    failCreateStatus: 500,
+    getDelayMs: 0,               // slow GET video answers (concurrency tests)
     failGets: 0,                 // answer 503 to the next GET video requests (Bunny API outage)
   };
 
@@ -71,7 +73,7 @@ function startBunnySimulator({ libraryId = '123456', apiKey = 'simulated-api-key
         return send(res, 200, { 'Content-Type': 'application/json' }, { totalItems: items.length, currentPage: 1, itemsPerPage: 100, items });
       }
       if (req.method === 'POST' && parts.length === 3 && parts[2] === 'videos') {
-        if (control.failNextCreates > 0) { control.failNextCreates--; req.resume(); return send(res, 500, {}, '{}'); }
+        if (control.failNextCreates > 0) { control.failNextCreates--; req.resume(); return send(res, control.failCreateStatus, {}, '{}'); }
         let raw = '';
         req.on('data', chunk => { raw += chunk; });
         req.on('end', () => {
@@ -85,6 +87,8 @@ function startBunnySimulator({ libraryId = '123456', apiKey = 'simulated-api-key
       }
       const video = videos.get(parts[3]);
       if (parts[2] === 'videos' && parts.length === 4 && req.method === 'GET') {
+        if (control.getDelayMs > 0 && !req.delayed) { req.delayed = true; setTimeout(() => server.emit('request', req, res), control.getDelayMs); return; }
+        if (video) video.gets = (video.gets ?? 0) + 1;
         if (control.failGets > 0) { control.failGets--; return send(res, 503, {}, '{}'); }
         if (!video || video.deleted) return send(res, 404, { 'Content-Type': 'application/json' }, { message: 'Not found' });
         if (video.status === 1 && (video.uploadedSeen ?? 0) < control.uploadedPolls) {

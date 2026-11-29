@@ -1,15 +1,15 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { prisma } from '@/lib/db';
 import { hasPermission } from '@/lib/permission-check';
 import { notifySafely } from '@/lib/notifications';
 import { normalizeLessonVideoReference } from '@/lib/lesson-video';
-import { applyBunnyPhase, isActiveStatus, type LinkIntent } from '@/lib/bunny-upload-operations';
-import { assertBunnyVideoReady, assertBunnyVideoUnused, authorizeCourseUpload, BunnyServerError, getBunnyVideo, isBunnyVideoId, type UploadScope, type UploadUser } from '@/lib/bunny-upload-server';
+import { applyBunnyPhase, CREATE_GRACE_MS, isActiveStatus, reconcileUncertainCreate, type LinkIntent } from '@/lib/bunny-upload-operations';
+import { assertBunnyVideoReady, assertBunnyVideoUnused, authorizeCourseUpload, BunnyServerError, findCreatedVideos, getBunnyVideo, isBunnyVideoId, type UploadScope, type UploadUser } from '@/lib/bunny-upload-server';
 
 /**
  * Bunny Upload V3 — what happens after the bytes left the browser, without the instructor's page:
  *  - follow-up: operations whose transfer finished (or went quiet) are checked at Bunny with back-off,
- *    by the worker tick, by a Bunny webhook (a hint only: the state is always re-read from Bunny's API),
+ *    by the worker tick, by a SIGNED Bunny webhook (still only a trigger: the state is re-read from Bunny's API),
  *    and whenever the instructor opens the uploads list;
  *  - linking: a READY video is attached to its lesson from the stored intent, at the instructor's
  *    explicit request ("link now", or "link automatically when ready"), with the same checks as a
@@ -20,6 +20,7 @@ import { assertBunnyVideoReady, assertBunnyVideoUnused, authorizeCourseUpload, B
 type Row = NonNullable<Awaited<ReturnType<typeof prisma.bunnyUploadOperation.findUnique>>>;
 const STALE_TRANSFER_MS = 30 * 60_000;
 const MAX_FOLLOW_MS = 7 * 24 * 3600_000;
+const ATTENTION_RECHECK_MS = 30 * 60_000;
 
 const embedOf = (row: Row) => `https://iframe.mediadelivery.net/embed/${row.libraryId}/${row.videoId}`;
 /** The id the lessons API gives a new lesson for (user, save operation): both paths create the same lesson. */
@@ -50,7 +51,7 @@ export async function checkOperation(row: Row): Promise<Row> {
     if (current.autoLink && current.linkIntent) return (await linkOperation(current).catch(() => null)) ?? current;
   }
   if (Date.now() - current.createdAt.getTime() > MAX_FOLLOW_MS && ['UPLOADED', 'PROCESSING'].includes(current.status)) {
-    return fail(current, 'processing_timeout', 'لم يكتمل تجهيز الفيديو لدى Bunny خلال 7 أيام', { status: 'NEEDS_REVIEW', nextCheckAt: null });
+    return fail(current, 'processing_timeout', 'لم يكتمل تجهيز الفيديو لدى Bunny خلال 7 أيام', { status: 'NEEDS_ATTENTION', nextCheckAt: null });
   }
   return current;
 }
@@ -71,25 +72,49 @@ async function settleIfUsed(row: Row): Promise<Row> {
   return prisma.bunnyUploadOperation.update({ where: { id: row.id }, data: { status: 'LINKED', linkedLessonId: usedBy, linkedAt: new Date(Date.now()), autoLink: false, nextCheckAt: null, lastErrorCode: null, lastError: null } });
 }
 
-/** Due operations: transfer done and waiting for Bunny, a transfer quiet for 30 minutes, or READY + auto-link. */
+/**
+ * One worker tick. Due operations:
+ *  - transfer done, waiting for Bunny (UPLOADED / PROCESSING) or READY with auto-link;
+ *  - a transfer quiet for 30 minutes (the browser may have finished without reporting);
+ *  - an uncertain create (CREATING) past its grace delay, and NEEDS_ATTENTION "not found" every 30 min
+ *    for 7 days: searched at Bunny, never created again (reconcileUncertainCreate).
+ * Each operation is handled under a lease, so overlapping ticks never process the same one twice. Nothing
+ * is lost when the scheduler stops: due rows simply wait for the next tick (or the uploads list).
+ */
 export async function followUpUploads({ userId, limit = 25 }: { userId?: string; limit?: number } = {}) {
   const now = new Date(Date.now());
+  const recent = { gt: new Date(now.getTime() - MAX_FOLLOW_MS) };
   const due = await prisma.bunnyUploadOperation.findMany({
     where: { ...(userId ? { userId } : {}), videoId: { not: null }, OR: [
       { status: { in: ['UPLOADED', 'PROCESSING'] }, OR: [{ nextCheckAt: null }, { nextCheckAt: { lte: now } }] },
       { status: 'READY', autoLink: true, linkedLessonId: null, OR: [{ nextCheckAt: null }, { nextCheckAt: { lte: now } }] },
-      { status: { in: ['CREATED', 'UPLOADING'] }, updatedAt: { lt: new Date(now.getTime() - STALE_TRANSFER_MS) }, createdAt: { gt: new Date(now.getTime() - MAX_FOLLOW_MS) } },
+      { status: { in: ['CREATED', 'UPLOADING'] }, updatedAt: { lt: new Date(now.getTime() - STALE_TRANSFER_MS) }, createdAt: recent },
     ] },
     orderBy: { updatedAt: 'asc' }, take: limit,
   });
   let changed = 0;
+  let busy = 0;
   for (const row of due) {
-    const after = await checkOperation(row).catch(() => row);
+    const after = await checkLeased(row.id).catch(() => row);
+    if (after === null) { busy++; continue; }
     if (after.status !== row.status) changed++;
-    // A quiet transfer that Bunny still shows as "created" is looked at again in 30 minutes, not every tick.
-    else if (['CREATED', 'UPLOADING'].includes(after.status)) await prisma.bunnyUploadOperation.update({ where: { id: row.id }, data: { checks: { increment: 1 } } });
   }
-  return { due: due.length, changed };
+  // Uncertain creates: the search's own conditional claim is the lock (no lease, it would move updatedAt).
+  const uncertain = await prisma.bunnyUploadOperation.findMany({
+    where: { ...(userId ? { userId } : {}), videoId: null, createdAt: recent, OR: [
+      { status: 'CREATING', NOT: { lastErrorCode: 'create_rejected' }, updatedAt: { lt: new Date(now.getTime() - CREATE_GRACE_MS) } },
+      { status: 'NEEDS_ATTENTION', lastErrorCode: 'create_not_found', updatedAt: { lt: new Date(now.getTime() - ATTENTION_RECHECK_MS) } },
+    ] },
+    orderBy: { updatedAt: 'asc' }, take: limit,
+  });
+  let reconciled = 0;
+  for (const row of uncertain) {
+    try { await reconcileUncertainCreate(row, findCreatedVideos); reconciled++; changed++; }
+    catch { /* still uncertain, needs attention, or claimed by another request */ }
+  }
+  // Handled webhook events are kept 30 days (Bunny retries for about 4 hours).
+  if (!userId) { try { await prisma.bunnyWebhookEvent.deleteMany({ where: { receivedAt: { lt: new Date(now.getTime() - 30 * 86400_000) } } }); } catch { /* best effort */ } }
+  return { due: due.length, changed, busy, uncertain: uncertain.length, reconciled };
 }
 
 /** Current rights of the operation's owner (role, ban and course ownership can change after the upload). */
@@ -224,24 +249,99 @@ export async function operationAction(user: UploadUser, operationId: string, act
   throw new BunnyServerError(400, 'إجراء غير معروف', 'invalid_request');
 }
 
+/** Largest webhook body accepted (Bunny's video webhook is a few hundred bytes). */
+const MAX_WEBHOOK_BYTES = 16 * 1024;
+/** Events older than this are acknowledged but not acted on (Bunny stops retrying after about 4 hours). */
+const STALE_EVENT_MS = 24 * 3600_000;
+const json = (body: object, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
+
 /**
- * Bunny Stream webhook (POST { VideoLibraryId, VideoGuid, Status }). Bunny does not sign it, so it is only a
- * hint: the operation is re-read from Bunny's API with the library key. Optional shared token in the URL
- * (?token=BUNNY_WEBHOOK_TOKEN). Videos that are not upload operations (e.g. class recordings) are ignored.
+ * Verifies a Bunny Stream webhook as documented by Bunny (https://docs.bunny.net/docs/stream-webhook):
+ * X-BunnyStream-Signature-Version = "v1", X-BunnyStream-Signature-Algorithm = "hmac-sha256",
+ * X-BunnyStream-Signature = lowercase hex HMAC-SHA256 of the RAW request body, keyed with the library's
+ * Read-Only API key (BUNNY_STREAM_READONLY_API_KEY). Constant-time comparison. Never logs secrets.
+ */
+export function verifyBunnyWebhookSignature(raw: Buffer, headers: Headers, secret: string): boolean {
+  if (headers.get('x-bunnystream-signature-version') !== 'v1') return false;
+  if ((headers.get('x-bunnystream-signature-algorithm') ?? '').toLowerCase() !== 'hmac-sha256') return false;
+  const given = headers.get('x-bunnystream-signature') ?? '';
+  if (!/^[0-9a-f]{64}$/.test(given)) return false;
+  const expected = createHmac('sha256', secret).update(raw).digest('hex');
+  return timingSafeEqual(Buffer.from(given, 'utf8'), Buffer.from(expected, 'utf8'));
+}
+
+/**
+ * Bunny Stream video webhook. Accepted only with a valid signature; each EventId is handled once (Bunny
+ * keeps it on redelivery); events older than 24 h are acknowledged without action; the library and video
+ * must match an upload operation of THIS library. Even then the webhook's Status is not trusted as the new
+ * state (its numbering also differs from the API's): it only makes the operation due, and the state is
+ * re-read from Bunny's API. Answers fast (Bunny expects a quick 2xx); the check runs right after.
+ * Videos that are not upload operations (e.g. class recordings) are acknowledged and ignored.
  */
 export async function handleBunnyWebhook(req: Request) {
-  const expected = process.env.BUNNY_WEBHOOK_TOKEN?.trim();
-  if (expected) {
+  const secret = process.env.BUNNY_STREAM_READONLY_API_KEY?.trim();
+  if (!secret) return json({ ok: false, error: 'not configured' }, 503);
+  // Optional extra gate; never sufficient on its own (the signature is the proof of origin).
+  const token = process.env.BUNNY_WEBHOOK_TOKEN?.trim();
+  if (token) {
     const given = Buffer.from(new URL(req.url).searchParams.get('token') ?? '');
-    const want = Buffer.from(expected);
-    if (given.length !== want.length || !timingSafeEqual(given, want)) return Response.json({ ok: false }, { status: 401 });
+    const want = Buffer.from(token);
+    if (given.length !== want.length || !timingSafeEqual(given, want)) return json({ ok: false }, 401);
   }
+  const declared = Number(req.headers.get('content-length') ?? 0);
+  if (declared > MAX_WEBHOOK_BYTES) return json({ ok: false }, 413);
+  const raw = Buffer.from(await req.arrayBuffer());
+  if (raw.length > MAX_WEBHOOK_BYTES) return json({ ok: false }, 413);
+  if (!verifyBunnyWebhookSignature(raw, req.headers, secret)) return json({ ok: false }, 401);
+
   let body: Record<string, unknown>;
-  try { body = await req.json(); } catch { return Response.json({ ok: false }, { status: 400 }); }
-  const videoId = typeof body?.VideoGuid === 'string' ? body.VideoGuid.toLowerCase() : '';
-  if (!isBunnyVideoId(videoId) || String(body.VideoLibraryId) !== process.env.BUNNY_LIBRARY_ID) return Response.json({ ok: true });
+  try { body = JSON.parse(raw.toString('utf8')); } catch { return json({ ok: false }, 400); }
+  if (!body || typeof body !== 'object') return json({ ok: false }, 400);
+  if (body.IsLiveStreamWebhook === true) return json({ ok: true, ignored: 'live' });
+  const libraryId = String(body.VideoLibraryId ?? '');
+  const videoId = typeof body.VideoGuid === 'string' ? body.VideoGuid.toLowerCase() : '';
+  const eventId = typeof body.EventId === 'string' ? body.EventId : '';
+  const status = Number(body.Status);
+  const eventAt = new Date(typeof body.Timestamp === 'string' ? body.Timestamp : '');
+  if (!isBunnyVideoId(videoId) || !/^[A-Za-z0-9-]{1,100}$/.test(eventId) || !Number.isSafeInteger(status) || Number.isNaN(eventAt.getTime())) return json({ ok: false }, 400);
+  // Signed by this library's key but for another library: acknowledge, do nothing.
+  if (libraryId !== process.env.BUNNY_LIBRARY_ID) return json({ ok: true, ignored: 'library' });
+
   const row = await prisma.bunnyUploadOperation.findUnique({ where: { videoId } });
-  // A burst of webhooks for one video re-reads Bunny at most once every 5 seconds.
-  if (row && (isActiveStatus(row.status) || row.status === 'FAILED') && Date.now() - row.updatedAt.getTime() > 5000) await checkOperation(row).catch(() => null);
-  return Response.json({ ok: true });
+  const stale = Date.now() - eventAt.getTime() > STALE_EVENT_MS;
+  const outcome = stale ? 'stale' : !row || row.libraryId !== libraryId ? 'unknown_video' : (isActiveStatus(row.status) || row.status === 'FAILED') ? 'queued' : 'ignored';
+  try {
+    await prisma.bunnyWebhookEvent.create({ data: { eventId, libraryId, videoId, status, eventAt, outcome } });
+  } catch (error) {
+    if ((error as { code?: string })?.code === 'P2002') return json({ ok: true, duplicate: true }); // redelivery
+    throw error;
+  }
+  if (outcome === 'queued' && row) {
+    await prisma.bunnyUploadOperation.update({ where: { id: row.id }, data: { nextCheckAt: new Date(Date.now()) } });
+    void checkLeased(row.id).catch(() => null);
+  }
+  return json({ ok: true });
+}
+
+/** Lease: one worker / webhook processes an operation at a time; an expired lease (crash) is retaken. */
+const LEASE_MS = 2 * 60_000;
+async function takeLease(id: string) {
+  const now = new Date(Date.now());
+  const taken = await prisma.bunnyUploadOperation.updateMany({
+    where: { id, OR: [{ leaseUntil: null }, { leaseUntil: { lt: now } }] },
+    data: { leaseUntil: new Date(now.getTime() + LEASE_MS) },
+  });
+  return taken.count === 1;
+}
+async function releaseLease(id: string) {
+  await prisma.bunnyUploadOperation.updateMany({ where: { id }, data: { leaseUntil: null } }).catch(() => {});
+}
+
+/** checkOperation under the lease; null when another worker holds it. */
+export async function checkLeased(id: string): Promise<Row | null> {
+  if (!await takeLease(id)) return null;
+  try {
+    const row = await prisma.bunnyUploadOperation.findUnique({ where: { id } });
+    return row ? await checkOperation(row) : null;
+  } finally { await releaseLease(id); }
 }
