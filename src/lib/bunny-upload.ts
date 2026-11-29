@@ -6,9 +6,19 @@ const EXPIRY_MARGIN_SECONDS = 120;
 const STORAGE_PREFIX = 'kq:bunny-upload:v2:';
 const PROCESSING_ATTEMPTS = 120;
 const PROCESSING_INTERVAL_MS = 5000;
+/** After tus's own retries are spent on a dropped connection, wait for the network and resume (bounded). */
+const NETWORK_RESUMES = 30;
+const REPORT_EVERY_MS = 30_000;
+const REPORT_EVERY_BYTES = 256 * 1024 * 1024;
 
-export type BunnyUploadState = 'Uploading' | 'Paused' | 'Retrying' | 'Processing' | 'Ready' | 'Failed';
+/**
+ * Uploading → (Retrying | Offline) → Uploaded (Bunny has every byte) → Processing (encoding) → Ready.
+ * From Uploaded on, the page may be closed: the server keeps following the video.
+ */
+export type BunnyUploadState = 'Uploading' | 'Paused' | 'Retrying' | 'Offline' | 'Uploaded' | 'Processing' | 'Ready' | 'Failed';
 export type BunnyUploadPurpose = 'lesson' | 'preview' | 'short';
+/** Where a lesson video goes once Ready (lets the server link it later without the page). */
+export type BunnyUploadLink = { kind: 'lesson-update'; lessonId: string } | { kind: 'lesson-create'; chapterId: string; saveId: string };
 
 export interface BunnyUploadResult {
   videoId: string;
@@ -29,6 +39,7 @@ export interface BunnyUploadOptions {
   userId?: string;
   courseId?: string;
   operationId?: string;
+  link?: BunnyUploadLink;
   onProgress?: (percent: number, detail?: BunnyUploadProgress) => void;
   onStateChange?: (state: BunnyUploadState) => void;
   signal?: AbortSignal;
@@ -65,6 +76,8 @@ interface UploadRecord {
 
 interface VideoState {
   state: 'uploading' | 'processing' | 'ready' | 'failed';
+  /** V3 servers: Bunny's finer phase ('uploaded' = all bytes received, encoding not started yet). */
+  phase?: 'created' | 'uploaded' | 'processing' | 'ready' | 'failed';
   videoId: string;
   libraryId: string;
   embedUrl?: string;
@@ -81,16 +94,27 @@ const runningOperations = new Map<string, Promise<BunnyUploadResult>>();
 const fileFingerprints = new WeakMap<File, Promise<string>>();
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/** Codes the server may send whose Arabic message is more precise than the generic one by status. */
+const SERVER_MESSAGES = new Set(['create_uncertain', 'create_in_progress', 'needs_review', 'operation_mismatch', 'operation_cancelled',
+  'file_too_large', 'unsupported_type', 'invalid_link', 'service_unavailable', 'bunny_unreachable']);
+
 export class BunnyUploadError extends Error {
+  /** Set once the operation is known, for the diagnostic id shown to the instructor. */
+  operationId?: string;
   constructor(
     message: string,
     public readonly status?: number,
     public readonly method?: string,
     public readonly videoId?: string,
+    /** Stable diagnostic code (network, session_expired, processing_timeout, ...). Never a secret. */
+    public readonly code: string = status === 0 ? 'network' : status === 401 || status === 403 ? 'forbidden' : status === 404 ? 'video_missing'
+      : status !== undefined && status >= 500 ? 'server_unavailable' : 'upload_failed',
   ) {
     super(message);
     this.name = 'BunnyUploadError';
   }
+  /** e.g. "KQ-UP-1a2b3c4d-network": quoted to support, matches the operation on the server. */
+  get diagnostic() { return `KQ-UP-${(this.operationId ?? '00000000').slice(0, 8)}-${this.code}`; }
 }
 
 export class BunnyUploadPaused extends Error {
@@ -258,10 +282,15 @@ export function createBunnyUpload(file: File, title: string, options: BunnyUploa
       }
       checkPaused();
       if (!response.ok) {
-        throw new BunnyUploadError(response.status === 403
+        type ErrorBody = { error?: unknown; code?: unknown };
+        let detail: ErrorBody | null = null;
+        try { detail = (await response.json()) as ErrorBody; } catch { /* no JSON body */ }
+        const code = typeof detail?.code === 'string' && /^[a-z_]{1,40}$/.test(detail.code) ? detail.code : undefined;
+        const serverMessage = code && SERVER_MESSAGES.has(code) && typeof detail?.error === 'string' && detail.error.length < 300 ? detail.error : undefined;
+        throw new BunnyUploadError(serverMessage ?? (response.status === 403
           ? 'لا تملك صلاحية استكمال هذا الفيديو أو انتهى إذن الاستكمال'
           : response.status === 404 ? 'لم يعد الفيديو موجوداً على Bunny؛ تعذر استكمال العملية'
-            : 'تعذر التحقق من عملية رفع الفيديو؛ أعد المحاولة بنفس الملف', response.status);
+            : 'تعذر التحقق من عملية رفع الفيديو؛ أعد المحاولة بنفس الملف'), response.status, undefined, record?.credentials?.videoId, code);
       }
       try { return await response.json(); }
       catch { checkPaused(); throw new BunnyUploadError('استجابة خادم الرفع غير صالحة'); }
@@ -285,8 +314,11 @@ export function createBunnyUpload(file: File, title: string, options: BunnyUploa
     const previous = record.credentials;
     const value = await api(previous ? 'refresh-upload' : 'create-video', previous
       ? { ...context(), videoId: previous.videoId, resumeToken: previous.resumeToken }
-      // The server checks type and size before it creates any Bunny video.
-      : { ...context(), title, file: { name: file.name, size: file.size, type: file.type } });
+      // The server checks type and size before it creates any Bunny video. The content digest lets the
+      // server find this upload again if the browser loses its record; the link lets it attach the
+      // video to the lesson without this page.
+      : { ...context(), title, file: { name: file.name, size: file.size, type: file.type },
+        ...(durableFingerprint() ? { fingerprint: record.fileFingerprint } : {}), ...(options.link ? { link: options.link } : {}) });
     const video = validateVideo(value);
     if (video.state === 'uploading') {
       record.credentials = validateCredentials(value);
@@ -300,10 +332,67 @@ export function createBunnyUpload(file: File, title: string, options: BunnyUploa
     return video;
   }
 
+  const durableFingerprint = () => /^[a-f0-9]{64}$/.test(record.fileFingerprint);
+
+  /**
+   * Fire-and-forget progress report to the server (TUS session URL, acknowledged bytes, transfer done).
+   * Never blocks or fails the upload: it only makes recovery possible after the browser loses its record.
+   */
+  let lastReport = { at: 0, bytes: 0 };
+  function report(extra: { offset?: number; transferred?: boolean; force?: boolean }) {
+    const credentials = record.credentials;
+    if (!credentials) return;
+    const now = Date.now();
+    if (!extra.force && !extra.transferred && now - lastReport.at < REPORT_EVERY_MS && (extra.offset ?? 0) - lastReport.bytes < REPORT_EVERY_BYTES) return;
+    lastReport = { at: now, bytes: extra.offset ?? lastReport.bytes };
+    try {
+      void fetch('/api/bunny/upload-report', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, cache: 'no-store', keepalive: true,
+        body: JSON.stringify({ ...context(), videoId: credentials.videoId, resumeToken: credentials.resumeToken,
+          uploadUrl: record.uploadUrl, sessionExpireTime: record.sessionExpireTime, offset: extra.offset, transferred: extra.transferred === true }),
+      }).catch(() => {});
+    } catch { /* reporting is best-effort */ }
+  }
+
+  /**
+   * No local record: ask the server whether this user already has an unfinished operation for the SAME
+   * file (digest + size) here. Resuming it avoids a second Bunny video after cleared storage or another
+   * browser profile. Any failure simply falls back to a new operation (the server still de-duplicates).
+   */
+  async function recoverFromServer(fileFingerprint: string): Promise<UploadRecord | undefined> {
+    if (!/^[a-f0-9]{64}$/.test(fileFingerprint) || options.operationId) return undefined;
+    let found: Record<string, unknown>;
+    try {
+      found = await api('find-upload', { purpose: options.purpose, ...(options.courseId ? { courseId: options.courseId } : {}), fingerprint: fileFingerprint, size: file.size }) as Record<string, unknown>;
+    } catch (error) {
+      if (error instanceof BunnyUploadPaused) throw error;
+      return undefined;
+    }
+    if (found?.found !== true || typeof found.operationId !== 'string' || !UUID.test(found.operationId) || typeof found.resumeToken !== 'string' || !hasIdentity({ ...found })) return undefined;
+    const videoId = found.videoId as string;
+    const libraryId = found.libraryId as string;
+    const credentials: UploadCapability = { videoId, libraryId, resumeToken: found.resumeToken };
+    let resumable = false;
+    try {
+      // Bunny's TUS host (or the loopback simulator while the app itself runs on loopback), nothing else.
+      resumable = typeof found.uploadUrl === 'string' && Number.isSafeInteger(found.sessionExpireTime)
+        && safeUploadUrl(found.uploadUrl, trustedEndpoint(`${new URL(found.uploadUrl).origin}/tusupload`));
+    } catch { resumable = false; }
+    return { version: 2, userId: options.userId, operationId: found.operationId, courseId: options.courseId, purpose: options.purpose, title, fileFingerprint,
+      credentials, restarts: 0, lostResource: false, transferred: found.transferred === true,
+      ...(resumable ? { uploadUrl: found.uploadUrl as string, uploadFingerprint: `${fileFingerprint}:${libraryId}:${videoId}`, sessionExpireTime: found.sessionExpireTime as number } : {}) };
+  }
+
   async function transfer() {
     checkPaused();
     const credentials = record.credentials!;
     const endpoint = trustedEndpoint(credentials.tusEndpoint);
+    if (record.uploadUrl && !safeUploadUrl(record.uploadUrl, endpoint)) {
+      // A session recovered from the server on another TUS host than the one now signed for: start a new
+      // session for the SAME video instead of sending credentials elsewhere.
+      record.uploadUrl = undefined; record.uploadFingerprint = undefined; record.sessionExpireTime = undefined;
+      persist();
+    }
     let sample: { at: number; sent: number } | undefined;
     let bytesPerSecond = 0;
     await new Promise<void>((resolve, reject) => {
@@ -359,6 +448,7 @@ export function createBunnyUpload(file: File, title: string, options: BunnyUploa
             record.uploadFingerprint = `${record.fileFingerprint}:${record.credentials!.libraryId}:${record.credentials!.videoId}`;
             record.sessionExpireTime = record.credentials!.expireTime!;
             persist();
+            report({ offset: 0, force: true });
           }
         },
         onShouldRetry(error) {
@@ -381,6 +471,7 @@ export function createBunnyUpload(file: File, title: string, options: BunnyUploa
               sample = { at: now, sent };
             }
             options.onProgress?.(total > 0 ? Number(((sent / total) * 100).toFixed(2)) : 0, { sent, total, bytesPerSecond: Math.round(bytesPerSecond) });
+            report({ offset: sent });
           }
         },
         onSuccess() {
@@ -389,6 +480,9 @@ export function createBunnyUpload(file: File, title: string, options: BunnyUploa
           record.uploadFingerprint = undefined;
           record.sessionExpireTime = undefined;
           persist();
+          // From here the server follows the video; the page may be closed.
+          report({ offset: file.size, transferred: true });
+          state('Uploaded');
           resolve();
         },
         onError: reject,
@@ -414,13 +508,16 @@ export function createBunnyUpload(file: File, title: string, options: BunnyUploa
     return readyResult;
   }
 
+  // "Uploaded": Bunny holds every byte but has not started encoding; "Processing": encoding.
+  const waiting = (video?: VideoState) => state(video ? (video.phase === 'uploaded' ? 'Uploaded' : 'Processing') : record.transferred ? 'Uploaded' : 'Processing');
+
   async function waitForReady(initial?: VideoState): Promise<BunnyUploadResult> {
-    state('Processing');
+    waiting(initial);
     let video = initial;
     for (let attempt = 0; attempt < PROCESSING_ATTEMPTS; attempt++) {
       checkPaused();
       if (video?.state === 'ready') return result(video);
-      if (video?.state === 'failed') throw new BunnyUploadError('فشلت معالجة الفيديو على Bunny؛ لم يتم حفظ الفيديو كدرس جاهز');
+      if (video?.state === 'failed') throw new BunnyUploadError('فشلت معالجة الفيديو على Bunny؛ لم يتم حفظ الفيديو كدرس جاهز', 422, undefined, video.videoId, 'processing_failed');
       if (attempt > 0) {
         await new Promise<void>((resolve, reject) => {
           const signal = abortController!.signal;
@@ -434,9 +531,9 @@ export function createBunnyUpload(file: File, title: string, options: BunnyUploa
         const credentials = record.credentials;
         if (!credentials) throw new BunnyUploadError('تعذر التحقق من هوية الفيديو');
         video = validateVideo(await api('upload-status', { ...context(), videoId: credentials.videoId, resumeToken: credentials.resumeToken }));
-        state('Processing');
+        waiting(video);
         if (video.state === 'ready') return result(video);
-        if (video.state === 'failed') throw new BunnyUploadError('فشلت معالجة الفيديو على Bunny؛ لم يتم حفظ الفيديو كدرس جاهز', 422);
+        if (video.state === 'failed') throw new BunnyUploadError('فشلت معالجة الفيديو على Bunny؛ لم يتم حفظ الفيديو كدرس جاهز', 422, undefined, video.videoId, 'processing_failed');
       } catch (error) {
         if (error instanceof BunnyUploadError && (error.status === 0 || error.status === 429 || (error.status !== undefined && error.status >= 500))) {
           state('Retrying');
@@ -445,8 +542,30 @@ export function createBunnyUpload(file: File, title: string, options: BunnyUploa
         throw error;
       }
     }
-    // No re-upload after processing timeout. A manual resume checks Bunny again.
-    throw new BunnyUploadError('الفيديو قيد المعالجة؛ اضغط استكمال للتحقق من جاهزيته لاحقاً');
+    // No re-upload after processing timeout. A manual resume checks Bunny again, and the server keeps
+    // following the video (the instructor can close the page).
+    throw new BunnyUploadError('الفيديو قيد المعالجة لدى Bunny؛ تتابع المنصة تجهيزه، ويمكنك الضغط على استكمال للتحقق لاحقاً', undefined, undefined, record.credentials?.videoId, 'processing_timeout');
+  }
+
+  /** Waits until the browser is back online (or a growing delay passes), unless paused. */
+  function waitForNetwork(attempt: number) {
+    return new Promise<void>((resolve, reject) => {
+      const signal = abortController!.signal;
+      const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+      // Jitter so many instructors behind one recovered link do not all resume in the same second.
+      const delay = Math.min(60_000, 2000 * 2 ** Math.min(attempt, 5)) * (0.8 + Math.random() * 0.4);
+      const done = () => { cleanup(); resolve(); };
+      const cancel = () => { cleanup(); reject(new BunnyUploadPaused()); };
+      const timer = setTimeout(done, offline ? 5 * 60_000 : delay);
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', cancel);
+        if (typeof window !== 'undefined') window.removeEventListener('online', done);
+      };
+      signal.addEventListener('abort', cancel, { once: true });
+      if (offline && typeof window !== 'undefined') window.addEventListener('online', done, { once: true });
+      if (signal.aborted) cancel();
+    });
   }
 
   async function execute(): Promise<BunnyUploadResult> {
@@ -474,6 +593,8 @@ export function createBunnyUpload(file: File, title: string, options: BunnyUploa
       } else {
         record = { version: 2, userId: options.userId, operationId: options.operationId ?? crypto.randomUUID(), courseId: options.courseId,
           purpose: options.purpose, title, fileFingerprint, restarts: 0, lostResource: false, transferred: false };
+        // The browser has no record of this file: the server may (same user, course, purpose and file).
+        record = await recoverFromServer(fileFingerprint) ?? record;
       }
       persist(); // Persist the operation ID BEFORE create-video, even if its response is lost.
       const existing = runningOperations.get(record.operationId);
@@ -492,6 +613,7 @@ export function createBunnyUpload(file: File, title: string, options: BunnyUploa
           persist();
           options.onProgress?.(0);
         }
+        let networkResumes = 0;
         for (;;) {
           try {
             state('Uploading');
@@ -530,10 +652,20 @@ export function createBunnyUpload(file: File, title: string, options: BunnyUploa
               }
             }
             if (failure instanceof BunnyUploadError) throw failure;
+            // No response at all (connection lost) after tus's own retries: wait for the network and resume
+            // the SAME session from the acknowledged offset, a bounded number of times.
+            if (!missingResource && !status && record.uploadUrl && networkResumes < NETWORK_RESUMES) {
+              networkResumes++;
+              state('Offline');
+              await waitForNetwork(networkResumes);
+              checkPaused();
+              continue;
+            }
             throw new BunnyUploadError(missingResource
               ? 'انتهت جلسة الرفع وتعذر استردادها بعد المحاولة المحدودة؛ لم يتم إنشاء فيديو مكرر'
               : `فشل رفع الفيديو${status ? ` (${method ?? 'TUS'} ${status})` : '؛ تحقق من الاتصال واضغط استكمال'}`,
-            status, method, record.credentials?.videoId);
+            status, method, record.credentials?.videoId,
+            missingResource ? 'session_expired' : !status ? 'network' : status === 401 || status === 403 ? 'signature_refused' : status >= 500 ? 'bunny_unavailable' : 'upload_failed');
           }
         }
       })();
@@ -565,8 +697,9 @@ export function createBunnyUpload(file: File, title: string, options: BunnyUploa
     pending = execute().catch(error => {
       if (paused || error instanceof BunnyUploadPaused) { state('Paused'); throw new BunnyUploadPaused(); }
       state('Failed');
-      if (error instanceof BunnyUploadError) throw error;
-      throw new BunnyUploadError('تعذر إكمال رفع الفيديو؛ استكمل المحاولة بنفس الملف');
+      const failure = error instanceof BunnyUploadError ? error : new BunnyUploadError('تعذر إكمال رفع الفيديو؛ استكمل المحاولة بنفس الملف');
+      failure.operationId ??= record?.operationId;
+      throw failure;
     }).finally(() => {
       pending = undefined;
       rejectTransfer = undefined;
@@ -592,6 +725,12 @@ export function createBunnyUpload(file: File, title: string, options: BunnyUploa
    */
   async function cancel(): Promise<void> {
     await pause();
+    // Hide it from the server-side uploads list too (best-effort; the Bunny video is not deleted).
+    const operationId = record?.operationId;
+    if (operationId && record.credentials) {
+      void fetch(`/api/bunny/operations/${operationId}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, cache: 'no-store',
+        body: JSON.stringify({ action: 'dismiss' }) }).catch(() => {});
+    }
     if (key) removeRecord(key);
     readyResult = undefined;
   }
@@ -602,6 +741,8 @@ export function createBunnyUpload(file: File, title: string, options: BunnyUploa
     pause,
     cancel,
     complete() { if (key) removeRecord(key); },
+    /** The operation id once known (for the server-side uploads list and background linking). */
+    get operationId(): string | undefined { return record?.operationId; },
   };
 }
 

@@ -4,7 +4,7 @@ import { NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth';
 import { prisma } from '@/lib/db';
-import { BunnyOperationError, createOrGetBunnyOperation } from '@/lib/bunny-upload-operations';
+import { applyBunnyPhase, BunnyOperationError, createOrGetBunnyOperation, operationKey, operationRow, type BunnyPhase, type CreatedCandidate, type LinkIntent } from '@/lib/bunny-upload-operations';
 import { parseBunnyEmbed } from '@/lib/bunny-embed';
 
 const RESUME_SCOPE = 'kq-academy:bunny-resume:v2:';
@@ -14,8 +14,13 @@ export const BUNNY_PRIVATE_HEADERS = { 'Cache-Control': 'private, no-store' };
 export interface UploadScope { operationId: string; courseId?: string; purpose: 'lesson' | 'preview' | 'short' }
 export interface UploadUser { id: string; role: string }
 export type BunnyVideoState = 'uploading' | 'processing' | 'ready' | 'failed';
+/** `code` is a stable diagnostic id (shown to the instructor with the operation, never a secret). */
 export class BunnyServerError extends Error {
-  constructor(public readonly status: number, message: string) { super(message); }
+  constructor(public readonly status: number, message: string, public readonly code = codeFor(status)) { super(message); }
+}
+function codeFor(status: number) {
+  return status === 401 ? 'unauthenticated' : status === 403 ? 'forbidden' : status === 404 ? 'not_found' : status === 409 ? 'conflict'
+    : status === 413 ? 'file_too_large' : status === 415 ? 'unsupported_type' : status === 503 ? 'service_unavailable' : status >= 500 ? 'bunny_unreachable' : 'invalid_request';
 }
 
 export function isBunnyVideoId(value: unknown): value is string {
@@ -112,7 +117,14 @@ export async function authorizeCourseUpload(user: UploadUser, scope: UploadScope
   if (course.instructorId !== user.id && !staff) throw new BunnyServerError(403, 'هذا الكورس لا يخص المدرّب');
 }
 
-export async function getBunnyVideo(videoId: string): Promise<{ videoId: string; libraryId: string; state: BunnyVideoState; embedUrl?: string }> {
+export interface BunnyVideoInfo { videoId: string; libraryId: string; state: BunnyVideoState; phase: BunnyPhase; bunnyStatus: number; embedUrl?: string }
+/** Bunny status -> phase: 0 created, 1 uploaded (bytes received, not yet encoding), 2/3/7/8 processing, 4 ready, other failed. */
+export function bunnyPhase(status: number): BunnyPhase {
+  return status === 0 ? 'created' : status === 1 ? 'uploaded' : status === 4 ? 'ready' : [2, 3, 7, 8].includes(status) ? 'processing' : 'failed';
+}
+
+/** `state` keeps its V2 meaning for every caller (class recordings included); `phase` adds the finer V3 view. */
+export async function getBunnyVideo(videoId: string): Promise<BunnyVideoInfo> {
   const { libraryId, apiKey } = configuration();
   if (!isBunnyVideoId(videoId)) throw new BunnyServerError(400, 'معرّف الفيديو غير صالح');
   let response: Response;
@@ -121,20 +133,44 @@ export async function getBunnyVideo(videoId: string): Promise<{ videoId: string;
     response = await fetch(`${bunnyApiBase()}/library/${libraryId}/videos/${videoId}`, {
       headers: { accept: 'application/json', AccessKey: apiKey }, cache: 'no-store', signal: AbortSignal.timeout(20000),
     });
-    if (response.status === 404) throw new BunnyServerError(404, 'الفيديو غير موجود، يرجى التحقق من الرابط');
-    if (!response.ok) throw new BunnyServerError(502, 'تعذّر التحقق من الفيديو، يرجى المحاولة مجدداً');
+    if (response.status === 404) throw new BunnyServerError(404, 'الفيديو غير موجود، يرجى التحقق من الرابط', 'video_missing');
+    if (!response.ok) throw new BunnyServerError(502, 'تعذّر التحقق من الفيديو، يرجى المحاولة مجدداً', 'bunny_error');
     video = await response.json();
   } catch (error) {
     if (error instanceof BunnyServerError) throw error;
-    throw new BunnyServerError(502, 'تعذّر الاتصال بخدمة الفيديو، يرجى المحاولة مجدداً');
+    throw new BunnyServerError(502, 'تعذّر الاتصال بخدمة الفيديو، يرجى المحاولة مجدداً', 'bunny_unreachable');
   }
   if (typeof video?.guid !== 'string' || video.guid.toLowerCase() !== videoId.toLowerCase()
     || String(video.videoLibraryId) !== libraryId || !Number.isInteger(video.status)) throw new BunnyServerError(502, 'تعذّر التحقق من الفيديو، يرجى المحاولة مجدداً');
   const state: BunnyVideoState = video.status === 0 ? 'uploading' : video.status === 4 ? 'ready'
     : [1, 2, 3, 7, 8].includes(video.status) ? 'processing' : 'failed';
-  return { videoId, libraryId, state,
+  return { videoId, libraryId, state, phase: bunnyPhase(video.status), bunnyStatus: video.status,
     ...(state === 'ready' ? { embedUrl: `https://iframe.mediadelivery.net/embed/${libraryId}/${videoId}` } : {}),
   };
+}
+
+/**
+ * Videos of the library with exactly this title, created after `since` (Bunny list API, newest first).
+ * Used only to settle a create whose response was lost; never to pick a video for a lesson.
+ */
+export async function findCreatedVideos(title: string, since: Date): Promise<CreatedCandidate[]> {
+  const { libraryId, apiKey } = configuration();
+  const query = new URLSearchParams({ page: '1', itemsPerPage: '100', orderBy: 'date', search: title });
+  const response = await fetch(`${bunnyApiBase()}/library/${libraryId}/videos?${query}`, {
+    headers: { accept: 'application/json', AccessKey: apiKey }, cache: 'no-store', signal: AbortSignal.timeout(20000),
+  });
+  if (!response.ok) throw new BunnyServerError(502, 'تعذر البحث في مكتبة الفيديو', 'bunny_error');
+  const data = await response.json();
+  if (!Array.isArray(data?.items)) throw new BunnyServerError(502, 'تعذر البحث في مكتبة الفيديو', 'bunny_error');
+  const out: CreatedCandidate[] = [];
+  for (const item of data.items) {
+    if (!isBunnyVideoId(item?.guid) || typeof item.title !== 'string' || String(item.videoLibraryId) !== libraryId) continue;
+    // Bunny reports UTC without a zone suffix.
+    const raw = typeof item.dateUploaded === 'string' ? item.dateUploaded : '';
+    const createdAt = new Date(/(?:[zZ]|[+-]\d\d:\d\d)$/.test(raw) ? raw : `${raw}Z`);
+    if (!Number.isNaN(createdAt.getTime()) && createdAt >= since && item.title === title) out.push({ videoId: item.guid.toLowerCase(), title: item.title, createdAt });
+  }
+  return out;
 }
 
 /** Guard writes of Bunny embeds, including manually pasted links. Other supported
@@ -165,6 +201,37 @@ export async function assertBunnyVideoUnused(videoUrl: unknown, exceptLessonId?:
   if (other) throw new BunnyServerError(409, 'هذا الفيديو مرتبط بدرس آخر؛ ارفع فيديو جديداً لهذا الدرس');
 }
 
+const FINGERPRINT = /^[a-f0-9]{64}$/;
+const SHORT_ID = /^[A-Za-z0-9_-]{1,200}$/;
+
+/** What a lesson upload will be attached to, checked against the course NOW (and again when linking). */
+async function parseLinkIntent(value: unknown, scope: UploadScope, title: string): Promise<LinkIntent | undefined> {
+  if (value === undefined || value === null) return undefined;
+  const link = value as Record<string, unknown>;
+  if (scope.purpose !== 'lesson' || !scope.courseId || typeof link !== 'object') throw new BunnyServerError(400, 'وجهة ربط الفيديو غير صالحة', 'invalid_link');
+  if (link.kind === 'lesson-update' && typeof link.lessonId === 'string' && SHORT_ID.test(link.lessonId)) {
+    const lesson = await prisma.lesson.findUnique({ where: { id: link.lessonId }, select: { isLive: true, chapter: { select: { courseId: true } } } });
+    if (!lesson || lesson.chapter.courseId !== scope.courseId || lesson.isLive) throw new BunnyServerError(400, 'الدرس غير موجود في هذا الكورس', 'invalid_link');
+    return { kind: 'lesson-update', lessonId: link.lessonId, title };
+  }
+  if (link.kind === 'lesson-create' && typeof link.chapterId === 'string' && SHORT_ID.test(link.chapterId) && isBunnyVideoId(link.saveId)) {
+    const chapter = await prisma.chapter.findUnique({ where: { id: link.chapterId }, select: { courseId: true } });
+    if (!chapter || chapter.courseId !== scope.courseId) throw new BunnyServerError(400, 'الفصل غير موجود في هذا الكورس', 'invalid_link');
+    return { kind: 'lesson-create', chapterId: link.chapterId, saveId: link.saveId, title };
+  }
+  throw new BunnyServerError(400, 'وجهة ربط الفيديو غير صالحة', 'invalid_link');
+}
+
+/** Bunny TUS resource URL reported by the browser: only Bunny's (or the loopback simulator's) /tusupload/. */
+function reportedUploadUrl(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > 1000) return null;
+  try {
+    const url = new URL(value);
+    const base = new URL(bunnyApiBase());
+    return url.origin === base.origin && /^\/tusupload\/[A-Za-z0-9._~%-]+$/.test(url.pathname) && !url.search && !url.hash && !url.username ? url.href : null;
+  } catch { return null; }
+}
+
 function parseScope(body: Record<string, unknown>): UploadScope {
   if (!isBunnyVideoId(body.operationId) || typeof body.purpose !== 'string' || !['lesson', 'preview', 'short'].includes(body.purpose)) throw new BunnyServerError(400, 'معرّف عملية الرفع أو نوعها غير صالح');
   if (body.courseId !== undefined && (typeof body.courseId !== 'string' || !body.courseId || body.courseId.length > 200)) throw new BunnyServerError(400, 'معرّف الكورس غير صالح');
@@ -173,7 +240,17 @@ function parseScope(body: Record<string, unknown>): UploadScope {
   return scope;
 }
 
-export async function handleBunnyUploadRequest(action: 'create' | 'refresh' | 'status', req: Request) {
+/** The signed-in uploader with the CURRENT database role (a ban or downgrade applies at once). */
+export async function currentUploader(): Promise<UploadUser> {
+  const session = await getServerSession(authOptions);
+  const id = session?.user?.id;
+  const user = id ? await prisma.user.findUnique({ where: { id }, select: { id: true, role: true, isBanned: true } }) : null;
+  if (!user || user.isBanned || !['INSTRUCTOR', 'ADMIN', 'OWNER'].includes(user.role)) throw new BunnyServerError(401, 'غير مصرح لك برفع الفيديو', 'unauthenticated');
+  if (user.role === 'ADMIN' && !await hasPermission(user.id, 'COURSES')) throw new BunnyServerError(403, 'ليس لديك الإذن المطلوب', 'forbidden');
+  return { id: user.id, role: user.role };
+}
+
+export async function handleBunnyUploadRequest(action: 'create' | 'refresh' | 'status' | 'report' | 'find', req: Request) {
   try {
     const session = await getServerSession(authOptions);
     const identity = session?.user;
@@ -185,6 +262,7 @@ export async function handleBunnyUploadRequest(action: 'create' | 'refresh' | 's
       body = await req.json();
       if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Invalid body');
     } catch { throw new BunnyServerError(400, 'طلب غير صالح'); }
+    if (action === 'find') return await findResumable(user as UploadUser, body);
     const scope = parseScope(body);
     if (user.role === 'ADMIN' && !await hasPermission(user.id, scope.purpose === 'short' ? 'MODERATION' : 'COURSES')) throw new BunnyServerError(403, 'Permission denied');
     await authorizeCourseUpload(user as UploadUser, scope);
@@ -193,8 +271,11 @@ export async function handleBunnyUploadRequest(action: 'create' | 'refresh' | 's
       if (typeof body.title !== 'string' || !body.title.trim() || body.title.length > 1000) throw new BunnyServerError(400, 'عنوان الفيديو مطلوب وبحد أقصى 1000 حرف');
       const title = body.title.trim();
       // Type and size first: no Bunny video is created for a file that cannot be uploaded.
-      validateUploadFile(body.file);
-      const operation = await createOrGetBunnyOperation({ userId: user.id, libraryId, ...scope, title }, async () => {
+      const file = validateUploadFile(body.file);
+      if (body.fingerprint !== undefined && (typeof body.fingerprint !== 'string' || !FINGERPRINT.test(body.fingerprint))) throw new BunnyServerError(400, 'بصمة الملف غير صالحة');
+      const linkIntent = await parseLinkIntent(body.link, scope, title);
+      const operation = await createOrGetBunnyOperation({ userId: user.id, libraryId, ...scope, title, file,
+        fingerprint: body.fingerprint as string | undefined, linkIntent }, async () => {
         const response = await fetch(`${bunnyApiBase()}/library/${libraryId}/videos`, {
           method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json', AccessKey: apiKey },
           body: JSON.stringify({ title }), cache: 'no-store', signal: AbortSignal.timeout(20000),
@@ -203,23 +284,81 @@ export async function handleBunnyUploadRequest(action: 'create' | 'refresh' | 's
         const data = await response.json();
         if (!isBunnyVideoId(data?.guid) || (data.videoLibraryId !== undefined && String(data.videoLibraryId) !== libraryId)) throw new BunnyServerError(502, 'استجابة إنشاء الفيديو غير صالحة');
         return data.guid;
-      });
+      }, findCreatedVideos);
       const resumeToken = createResumeToken(user.id, libraryId, operation.videoId, scope, apiKey);
       if (!operation.created) {
         const video = await getBunnyVideo(operation.videoId);
+        const row = await prisma.bunnyUploadOperation.findUnique({ where: operationKey(user.id, scope.operationId), select: { id: true } });
+        if (row) await applyBunnyPhase(row.id, video.phase, video.bunnyStatus);
         if (video.state !== 'uploading') return NextResponse.json({ ...video, operationId: scope.operationId, resumeToken }, { headers: BUNNY_PRIVATE_HEADERS });
       }
       return NextResponse.json(signBunnyUpload(libraryId, apiKey, operation.videoId, resumeToken, scope.operationId), { headers: BUNNY_PRIVATE_HEADERS });
     }
     if (!isBunnyVideoId(body.videoId)) throw new BunnyServerError(400, 'معرّف الفيديو غير صالح');
-    if (!verifyResumeToken(body.resumeToken, user.id, libraryId, body.videoId, scope, apiKey)) throw new BunnyServerError(403, 'إذن الاستكمال منتهٍ أو لا يخص المستخدم والكورس والفيديو');
+    if (!verifyResumeToken(body.resumeToken, user.id, libraryId, body.videoId, scope, apiKey)) throw new BunnyServerError(403, 'إذن الاستكمال منتهٍ أو لا يخص المستخدم والكورس والفيديو', 'resume_token_invalid');
+    const row = await operationRow({ userId: user.id, libraryId, ...scope, videoId: body.videoId });
+    if (action === 'report') {
+      // Progress report from the browser (no Bunny call): where the TUS session is and how far it got,
+      // so a reload, another browser profile or cleared storage can still resume the same session.
+      if (!row) throw new BunnyServerError(409, 'عملية الرفع غير معروفة', 'operation_unknown');
+      const transferred = body.transferred === true;
+      if (['CREATED', 'UPLOADING', 'FAILED'].includes(row.status)) {
+        const uploadUrl = reportedUploadUrl(body.uploadUrl);
+        const expire = Number(body.sessionExpireTime);
+        const offset = Number(body.offset);
+        await prisma.bunnyUploadOperation.update({ where: { id: row.id }, data: {
+          status: transferred ? 'UPLOADED' : 'UPLOADING',
+          ...(uploadUrl && Number.isSafeInteger(expire) && !transferred ? { tusUploadUrl: uploadUrl, tusExpiresAt: new Date(expire * 1000) } : {}),
+          ...(Number.isSafeInteger(offset) && offset >= 0 ? { uploadedBytes: BigInt(offset) } : {}),
+          // The follow-up worker confirms with Bunny right away; the browser may be closed from here on.
+          ...(transferred ? { uploadedAt: new Date(), tusUploadUrl: null, tusExpiresAt: null, nextCheckAt: new Date() } : {}),
+          lastErrorCode: null, lastError: null,
+        } });
+      }
+      return NextResponse.json({ ok: true }, { headers: BUNNY_PRIVATE_HEADERS });
+    }
     const video = await getBunnyVideo(body.videoId);
+    if (row) await applyBunnyPhase(row.id, video.phase, video.bunnyStatus);
     // Signing cannot resurrect parts after the old server-side TUS resource dies.
     if (action === 'refresh' && video.state === 'uploading') return NextResponse.json(signBunnyUpload(libraryId, apiKey, body.videoId, body.resumeToken as string, scope.operationId), { headers: BUNNY_PRIVATE_HEADERS });
     return NextResponse.json({ ...video, operationId: scope.operationId, resumeToken: body.resumeToken }, { headers: BUNNY_PRIVATE_HEADERS });
   } catch (error) {
     const known = error instanceof BunnyServerError || error instanceof BunnyOperationError;
-    if (!known) console.error('Bunny upload request failed');
-    return NextResponse.json({ error: known ? error.message : 'تعذر إتمام طلب الرفع؛ أعد نفس العملية لاحقاً' }, { status: known ? error.status : 500, headers: BUNNY_PRIVATE_HEADERS });
+    if (!known) console.error('Bunny upload request failed', error instanceof Error ? error.name : 'unknown');
+    return NextResponse.json({ error: known ? error.message : 'تعذر إتمام طلب الرفع؛ أعد نفس العملية لاحقاً', code: known ? error.code : 'server_error' },
+      { status: known ? error.status : 500, headers: BUNNY_PRIVATE_HEADERS });
   }
+}
+
+/**
+ * The browser lost its record (cleared storage, another profile, the same file on another device):
+ * find the user's unfinished operation for the SAME file (content digest + size) in the same course and
+ * purpose, and hand back a fresh resume proof for it, so the upload resumes instead of creating a
+ * second video.
+ */
+async function findResumable(user: UploadUser, body: Record<string, unknown>) {
+  const purpose = body.purpose;
+  if (typeof purpose !== 'string' || !['lesson', 'preview', 'short'].includes(purpose)) throw new BunnyServerError(400, 'نوع عملية الرفع غير صالح');
+  if (body.courseId !== undefined && (typeof body.courseId !== 'string' || !body.courseId || body.courseId.length > 200)) throw new BunnyServerError(400, 'معرّف الكورس غير صالح');
+  if (typeof body.fingerprint !== 'string' || !FINGERPRINT.test(body.fingerprint)) throw new BunnyServerError(400, 'بصمة الملف غير صالحة');
+  const size = Number(body.size);
+  if (!Number.isSafeInteger(size) || size <= 0) throw new BunnyServerError(400, 'حجم الملف غير صالح');
+  const courseId = body.courseId as string | undefined;
+  if (purpose !== 'short' && !courseId) throw new BunnyServerError(400, 'الكورس مطلوب');
+  await authorizeCourseUpload(user, { operationId: '', purpose: purpose as UploadScope['purpose'], ...(courseId ? { courseId } : {}) });
+  const { libraryId, apiKey } = configuration();
+  const row = await prisma.bunnyUploadOperation.findFirst({
+    where: { userId: user.id, libraryId, purpose, courseId: courseId ?? null, fileFingerprint: body.fingerprint, fileSize: BigInt(size),
+      videoId: { not: null }, status: { in: ['CREATED', 'UPLOADING', 'UPLOADED', 'PROCESSING', 'READY'] },
+      createdAt: { gt: new Date(Date.now() - (RESUME_TTL - 3600) * 1000) } },
+    orderBy: { createdAt: 'desc' },
+  });
+  if (!row?.videoId) return NextResponse.json({ found: false }, { headers: BUNNY_PRIVATE_HEADERS });
+  const scope: UploadScope = { operationId: row.operationId, purpose: row.purpose as UploadScope['purpose'], ...(row.courseId ? { courseId: row.courseId } : {}) };
+  const sessionValid = row.tusUploadUrl && row.tusExpiresAt && row.tusExpiresAt.getTime() > Date.now() + 120_000;
+  return NextResponse.json({ found: true, operationId: row.operationId, videoId: row.videoId, libraryId: row.libraryId, title: row.title, status: row.status,
+    transferred: ['UPLOADED', 'PROCESSING', 'READY'].includes(row.status),
+    resumeToken: createResumeToken(user.id, libraryId, row.videoId, scope, apiKey),
+    ...(sessionValid ? { uploadUrl: row.tusUploadUrl, sessionExpireTime: Math.floor(row.tusExpiresAt!.getTime() / 1000) } : {}),
+  }, { headers: BUNNY_PRIVATE_HEADERS });
 }

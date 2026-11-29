@@ -28,8 +28,8 @@ function response(status, headers = {}) {
 // Use the installed tus-js-client state machine, not a mock of its resume,
 // retry, HEAD fallback, or request-hook behavior. Only transport is scripted.
 async function scenario(run, config = {}) {
-  const { steps = [], size = CHUNK + 3, apiSteps, storage = new Map() } = config;
-  const requests = [], apiCalls = [], options = [], aborted = [], progress = [], states = [], writes = [];
+  const { steps = [], size = CHUNK + 3, apiSteps, storage = new Map(), found = { found: false } } = config;
+  const requests = [], apiCalls = [], options = [], aborted = [], progress = [], states = [], writes = [], sideCalls = [];
   const originalFetch = globalThis.fetch;
   const storageDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   const now = Date.now;
@@ -82,6 +82,11 @@ async function scenario(run, config = {}) {
   } });
   globalThis.fetch = async (url, init) => {
     const data = JSON.parse(init.body);
+    // V3 side channels (progress reports, server-side recovery lookup, dismiss): recorded apart from the scripted API.
+    if (/upload-report$|find-upload$|\/operations\//.test(url)) {
+      sideCalls.push({ url, data });
+      return { ok: true, status: 200, json: async () => (url.endsWith('find-upload') ? found : { ok: true }) };
+    }
     apiCalls.push({ url, ...init, data });
     const step = apiSteps?.[apiCalls.length - 1];
     if (apiSteps) assert.ok(step, `Unexpected API request ${url}`);
@@ -105,7 +110,7 @@ async function scenario(run, config = {}) {
   });
   try {
     await run({ ...module, createController, reload: () => loadTs('../src/lib/bunny-upload.ts', { 'tus-js-client': { Upload } }),
-      file, requests, apiCalls, options, aborted, progress, states, storage, writes });
+      file, requests, apiCalls, options, aborted, progress, states, storage, writes, sideCalls });
     assert.equal(index, steps.length, 'Every scripted TUS request was consumed');
     if (apiSteps) assert.equal(apiCalls.length, apiSteps.length, 'Every scripted API request was consumed');
   } finally {
@@ -139,14 +144,17 @@ test('successful direct upload uses exact signed headers, 16MiB sequential chunk
     }
     assert.equal(apiCalls[0].url, '/api/bunny/create-video');
     // The server checks the file's type and size before it creates any Bunny video.
-    assert.deepEqual({ ...apiCalls[0].data, operationId: 'stable-uuid' }, { ...CONTEXT, operationId: 'stable-uuid', title: 'Lesson title',
-      file: { name: 'lecture.mp4', size: CHUNK + 3, type: 'video/mp4' } });
+    // V3 adds the file's content digest (for server-side recovery); never the bytes.
+    assert.match(apiCalls[0].data.fingerprint, /^[a-f0-9]{64}$/);
+    assert.deepEqual({ ...apiCalls[0].data, operationId: 'stable-uuid', fingerprint: 'x' }, { ...CONTEXT, operationId: 'stable-uuid', title: 'Lesson title',
+      file: { name: 'lecture.mp4', size: CHUNK + 3, type: 'video/mp4' }, fingerprint: 'x' });
     assert.match(apiCalls[0].data.operationId, /^[a-f0-9-]{36}$/);
     assert.equal(apiCalls[1].url, '/api/bunny/upload-status');
     assert.equal(apiCalls[1].data.operationId, apiCalls[0].data.operationId);
     assert.ok(apiCalls.every(call => call.cache === 'no-store'));
     assert.ok(states.includes('Uploading'));
-    assert.ok(states.includes('Processing'));
+    // V3: 'Uploaded' (Bunny holds every byte) is its own state between the transfer and Ready.
+    assert.ok(states.includes('Uploaded'));
     assert.equal(states.at(-1), 'Ready');
     assert.equal(progress.at(-1), 100);
     assert.ok([...storage.values()].every(raw => JSON.parse(raw).uploadUrl === undefined));
@@ -162,7 +170,7 @@ test('small upload resolves only after Bunny readiness, never merely after trans
     const result = await createController().start();
     assert.equal(statusChecked, true);
     assert.equal(result.embedUrl, ready().embedUrl);
-    assert.ok(states.indexOf('Processing') < states.indexOf('Ready'));
+    assert.ok(states.indexOf('Uploaded') > -1 && states.indexOf('Uploaded') < states.indexOf('Ready'));
   }, { size: 3, steps: [create(), patch(3)], apiSteps: [
     { path: 'create-video', body: ticket() },
     { path: 'upload-status', body: ready(), inspect: () => { statusChecked = true; } },
@@ -569,4 +577,93 @@ test('browser responses lose their status on abort: an expired session (PATCH 40
   await scenario(async ({ createController }) => {
     await assert.rejects(createController().start(), error => error.status === 401 && error.method === 'PATCH' && /401/.test(error.message));
   }, { steps: [create(), patch(0, { status: 401, xhrLike: true })] });
+});
+
+// ---------------- Bunny Upload V3 ----------------
+const OPERATION = '0f0f0f0f-1111-4222-8333-444444444444';
+
+test('V3: a browser that lost its record resumes the session the server knows (HEAD on the same URL, no new video)', async () => {
+  await scenario(async ({ createController, requests, apiCalls, sideCalls }) => {
+    await createController().start();
+    assert.equal(sideCalls[0].url, '/api/bunny/find-upload');
+    assert.match(sideCalls[0].data.fingerprint, /^[a-f0-9]{64}$/);
+    assert.equal(sideCalls[0].data.size, CHUNK + 3);
+    assert.equal(apiCalls.filter(c => c.url.endsWith('create-video')).length, 0, 'no second video');
+    assert.equal(apiCalls[0].url, '/api/bunny/refresh-upload');
+    assert.equal(apiCalls[0].data.operationId, OPERATION);
+    assert.deepEqual(requests.map(r => r.method), ['HEAD', 'PATCH']);
+    assert.ok(requests.every(r => r.url === `${ENDPOINT}/one`));
+  }, {
+    found: { found: true, operationId: OPERATION, videoId: VIDEO, libraryId: '123', resumeToken: 'scoped-ownership-proof',
+      uploadUrl: `${ENDPOINT}/one`, sessionExpireTime: Math.floor(Date.now() / 1000) + 3600, transferred: false },
+    steps: [head(CHUNK), patch(CHUNK + 3)],
+    apiSteps: [{ path: 'refresh-upload', body: ticket() }, { path: 'upload-status', body: ready() }],
+  });
+});
+
+test('V3: a recovered upload that Bunny already received only waits for readiness', async () => {
+  await scenario(async ({ createController, requests, apiCalls }) => {
+    await createController().start();
+    assert.equal(requests.length, 0);
+    assert.deepEqual(apiCalls.map(c => c.url), ['/api/bunny/refresh-upload', '/api/bunny/upload-status']);
+  }, {
+    found: { found: true, operationId: OPERATION, videoId: VIDEO, libraryId: '123', resumeToken: 'scoped-ownership-proof', transferred: true },
+    apiSteps: [{ path: 'refresh-upload', body: { state: 'processing', phase: 'processing', videoId: VIDEO, libraryId: '123' } }, { path: 'upload-status', body: ready() }],
+  });
+});
+
+test('V3: a recovery record on a foreign host never receives credentials', async () => {
+  await scenario(async ({ createController, requests }) => {
+    await createController().start();
+    assert.equal(requests[0].method, 'POST', 'a new session for the SAME video, not the foreign URL');
+    assert.equal(requests[0].url, ENDPOINT);
+    assert.ok(requests.every(r => !r.url.includes('evil')));
+  }, {
+    found: { found: true, operationId: OPERATION, videoId: VIDEO, libraryId: '123', resumeToken: 'scoped-ownership-proof',
+      uploadUrl: 'https://evil.test/tusupload/one', sessionExpireTime: Math.floor(Date.now() / 1000) + 3600 },
+    steps: [create(), patch(CHUNK), patch(CHUNK + 3)],
+    apiSteps: [{ path: 'refresh-upload', body: ticket() }, { path: 'upload-status', body: ready() }],
+  });
+});
+
+test('V3: when tus retries are spent on a dropped connection, the upload waits for the network and resumes the SAME session', async () => {
+  const timeout = globalThis.setTimeout;
+  // The network wait for the first resume is 3.2-4.8 s; run it at once (other timers keep their delay).
+  globalThis.setTimeout = (callback, delay, ...args) => timeout(callback, delay >= 3000 && delay < 5000 ? 0 : delay, ...args);
+  try {
+    await scenario(async ({ createController, requests, states, apiCalls }) => {
+      await createController().start();
+      assert.ok(states.includes('Offline'));
+      assert.equal(requests.filter(r => r.method === 'POST').length, 1);
+      assert.ok(requests.slice(1).every(r => r.url === `${ENDPOINT}/one`));
+      assert.equal(apiCalls.filter(c => c.url.endsWith('create-video')).length, 1);
+      assert.equal(states.at(-1), 'Ready');
+    }, { size: 3, steps: [create(), patch(0, { error: Error('offline') }),
+      ...Array.from({ length: 7 }, () => ({ method: 'HEAD', error: Error('offline') })), head(0, 3), patch(3)] });
+  } finally { globalThis.setTimeout = timeout; }
+});
+
+test('V3: failures carry a diagnostic id with the operation and a stable code', async () => {
+  await scenario(async ({ createController }) => {
+    await assert.rejects(createController().start(), error => error.code === 'signature_refused'
+      && /^KQ-UP-[0-9a-f]{8}-signature_refused$/.test(error.diagnostic));
+  }, { steps: [create(), patch(0, { status: 401, xhrLike: true })] });
+  await scenario(async ({ createController }) => {
+    await assert.rejects(createController().start(), error => error.code === 'processing_failed');
+  }, { size: 3, steps: [create(), patch(3)], apiSteps: [{ path: 'create-video', body: ticket() }, { path: 'upload-status', body: { state: 'failed', videoId: VIDEO, libraryId: '123' } }] });
+  // The server's precise message is shown for known codes (e.g. an uncertain create).
+  await scenario(async ({ createController }) => {
+    await assert.rejects(createController().start(), error => error.code === 'create_uncertain' && /لم تُحسم/.test(error.message));
+  }, { apiSteps: [{ path: 'create-video', status: 409, body: { error: 'نتيجة إنشاء الفيديو لم تُحسم بعد', code: 'create_uncertain' } }] });
+});
+
+test('V3: the lesson link goes with create; progress reports carry the session but never the signature or file bytes', async () => {
+  await scenario(async ({ createController, apiCalls, sideCalls }) => {
+    await createController({ link: { kind: 'lesson-update', lessonId: 'lesson-1' } }).start();
+    assert.deepEqual(apiCalls[0].data.link, { kind: 'lesson-update', lessonId: 'lesson-1' });
+    const reports = sideCalls.filter(c => c.url === '/api/bunny/upload-report');
+    assert.ok(reports.some(r => r.data.uploadUrl === `${ENDPOINT}/one`));
+    assert.ok(reports.some(r => r.data.transferred === true && r.data.offset === CHUNK + 3));
+    assert.ok(reports.every(r => !('signature' in r.data) && !JSON.stringify(r.data).includes('a'.repeat(64))));
+  }, { steps: [create(), patch(CHUNK), patch(CHUNK + 3)] });
 });

@@ -43,7 +43,8 @@ function editorHarness(t, { lesson, uploader, respond } = {}) {
     },
     useState: initial => {
       const index = cursor++;
-      if (!(index in slots)) slots[index] = initial;
+      // Like React: a function initial value is a lazy initializer, called once.
+      if (!(index in slots)) slots[index] = typeof initial === 'function' ? initial() : initial;
       return [slots[index], value => { slots[index] = typeof value === 'function' ? value(slots[index]) : value; }];
     },
   };

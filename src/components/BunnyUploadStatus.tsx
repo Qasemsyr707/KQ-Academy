@@ -7,6 +7,8 @@ const descriptions: Record<BunnyUploadState, string> = {
   Uploading: 'جاري رفع الفيديو...',
   Paused: 'تم إيقاف الرفع مؤقتاً، يمكنك استكماله عند الاستعداد',
   Retrying: 'انقطع الاتصال؛ جاري استعادته لاستكمال الرفع من حيث توقف...',
+  Offline: 'لا يوجد اتصال بالإنترنت؛ سيُستكمل الرفع تلقائياً من حيث توقف عند عودة الاتصال',
+  Uploaded: 'اكتمل رفع الملف إلى Bunny؛ بانتظار بدء تجهيز الفيديو...',
   Processing: 'اكتمل النقل؛ جاري تجهيز الفيديو للمشاهدة...',
   Ready: 'الفيديو جاهز للمشاهدة',
   Failed: 'تعذّر رفع الفيديو، يرجى المحاولة مجدداً',
@@ -30,7 +32,7 @@ export function remainingLabel(detail: BunnyUploadProgress): string | null {
   return `${Math.floor(seconds / 3600)} س ${Math.ceil((seconds % 3600) / 60)} د`;
 }
 
-export function BunnyUploadStatus({ state, progress, detail, onPause, onResume, onCancel, busy = false }: {
+export function BunnyUploadStatus({ state, progress, detail, onPause, onResume, onCancel, onBackground, error, busy = false }: {
   state: BunnyUploadState | null;
   progress: number;
   detail?: BunnyUploadProgress | null;
@@ -38,11 +40,16 @@ export function BunnyUploadStatus({ state, progress, detail, onPause, onResume, 
   onResume?: () => void;
   /** Stop and forget the upload; asks for confirmation first (its progress is lost). */
   onCancel?: () => void | Promise<void>;
+  /** After the transfer: let the platform finish preparing and linking without this page. */
+  onBackground?: () => void | Promise<void>;
+  /** Last failure, with the diagnostic id to quote to support. */
+  error?: { message: string; diagnostic: string } | null;
   busy?: boolean;
 }) {
   const [confirming, setConfirming] = useState(false);
   if (!state) return null;
-  const transferring = state === 'Uploading' || state === 'Retrying' || state === 'Paused';
+  const transferring = state === 'Uploading' || state === 'Retrying' || state === 'Paused' || state === 'Offline';
+  const afterTransfer = state === 'Uploaded' || state === 'Processing';
   const remaining = detail ? remainingLabel(detail) : null;
   return (
     <div style={{ marginTop: '1rem' }}>
@@ -61,7 +68,7 @@ export function BunnyUploadStatus({ state, progress, detail, onPause, onResume, 
         ) : null}
       </div>
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginTop: '0.5rem' }}>
-        {(state === 'Uploading' || state === 'Retrying') && (
+        {(state === 'Uploading' || state === 'Retrying' || state === 'Offline') && (
           <button type="button" className="btn" onClick={onPause}>إيقاف مؤقت</button>
         )}
         {(state === 'Paused' || state === 'Failed') && (
@@ -69,17 +76,31 @@ export function BunnyUploadStatus({ state, progress, detail, onPause, onResume, 
             {state === 'Paused' ? 'استكمال الرفع' : 'إعادة المحاولة'}
           </button>
         )}
+        {onBackground && afterTransfer && (
+          <button type="button" className="btn btn-solid" onClick={() => { void onBackground(); }}>متابعة في الخلفية وربطه تلقائياً</button>
+        )}
         {onCancel && state !== 'Ready' && !confirming && (
           <button type="button" className="btn" onClick={() => setConfirming(true)} style={{ background: 'rgba(239,83,80,0.12)', color: 'var(--danger)' }}>
             إلغاء الرفع
           </button>
         )}
       </div>
+      {(state === 'Uploading' || state === 'Retrying' || state === 'Offline') ? (
+        <p style={{ margin: '0.5rem 0 0', fontSize: '0.85rem', color: 'var(--text-3)' }}>أبقِ هذه الصفحة مفتوحة حتى يكتمل نقل الملف؛ إن أُغلقت يمكنك استكمال الرفع لاحقاً باختيار نفس الملف.</p>
+      ) : null}
+      {afterTransfer ? (
+        <p style={{ margin: '0.5rem 0 0', fontSize: '0.85rem', color: 'var(--text-3)' }}>اكتمل نقل الملف. يمكنك الانتظار هنا، أو المتابعة في الخلفية: تتابع المنصة تجهيز الفيديو وتظهر حالته في «عمليات رفع الفيديو».</p>
+      ) : null}
+      {state === 'Failed' && error ? (
+        <p role="alert" style={{ margin: '0.5rem 0 0', fontSize: '0.85rem', color: 'var(--danger)' }}>
+          {error.message} <span style={{ color: 'var(--text-3)' }}>رمز التشخيص: <bdi dir="ltr">{error.diagnostic}</bdi></span>
+        </p>
+      ) : null}
       {onCancel && confirming && state !== 'Ready' ? (
         <div role="alertdialog" aria-labelledby="bunny-cancel-title" style={{ marginTop: '0.75rem', padding: '0.75rem 1rem', borderRadius: 10,
           border: '1px solid rgba(239,83,80,0.4)', background: 'rgba(239,83,80,0.08)' }}>
           <p id="bunny-cancel-title" style={{ margin: '0 0 0.6rem' }}>
-            {state === 'Processing'
+            {afterTransfer
               ? 'اكتمل نقل الفيديو وهو قيد التجهيز. إلغاء الآن يعني عدم ربطه بالدرس، ولن يُحذف من مكتبة الفيديو.'
               : 'سيتوقف الرفع ولن يمكن استكماله من النقطة الحالية؛ رفع الملف لاحقاً يبدأ من الصفر.'}
           </p>

@@ -21,6 +21,10 @@ function startBunnySimulator({ libraryId = '123456', apiKey = 'simulated-api-key
     throttleBytesPerSecond: 0,   // 0 = unlimited
     processingPolls,             // GET video polls in "processing" before ready
     failProcessing: false,
+    uploadedPolls: 0,            // GET video polls that still report status 1 (uploaded, encoding not started)
+    dropNextCreates: 0,          // create the video, then destroy the connection (lost create response)
+    failNextCreates: 0,          // answer 500 WITHOUT creating anything
+    failGets: 0,                 // answer 503 to the next GET video requests (Bunny API outage)
   };
 
   const signature = (expire, videoId) => createHash('sha256').update(`${libraryId}${apiKey}${expire}${videoId}`).digest('hex');
@@ -57,21 +61,35 @@ function startBunnySimulator({ libraryId = '123456', apiKey = 'simulated-api-key
     // ----- Stream API -----
     if (parts[0] === 'library') {
       if (parts[1] !== libraryId || req.headers.accesskey !== apiKey) return send(res, 401, { 'Content-Type': 'application/json' }, { message: 'Unauthorized' });
+      if (req.method === 'GET' && parts.length === 3 && parts[2] === 'videos') {
+        // List API (used only to settle a lost create): search by title, newest first, UTC without zone.
+        const search = url.searchParams.get('search') ?? '';
+        stats.lists = (stats.lists ?? 0) + 1;
+        const items = [...videos.entries()].filter(([, v]) => !v.deleted && (!search || v.title.includes(search)))
+          .sort((a, b) => b[1].createdAt - a[1].createdAt)
+          .map(([guid, v]) => ({ guid, title: v.title, videoLibraryId: Number(libraryId), status: v.status, dateUploaded: new Date(v.createdAt).toISOString().replace('Z', '') }));
+        return send(res, 200, { 'Content-Type': 'application/json' }, { totalItems: items.length, currentPage: 1, itemsPerPage: 100, items });
+      }
       if (req.method === 'POST' && parts.length === 3 && parts[2] === 'videos') {
+        if (control.failNextCreates > 0) { control.failNextCreates--; req.resume(); return send(res, 500, {}, '{}'); }
         let raw = '';
         req.on('data', chunk => { raw += chunk; });
         req.on('end', () => {
           const guid = randomUUID();
           stats.creates++;
-          videos.set(guid, { title: JSON.parse(raw || '{}').title, status: 0, polls: 0, deleted: false });
+          videos.set(guid, { title: JSON.parse(raw || '{}').title, status: 0, polls: 0, deleted: false, createdAt: Date.now() });
+          if (control.dropNextCreates > 0) { control.dropNextCreates--; res.socket?.destroy(); return; }
           send(res, 200, { 'Content-Type': 'application/json' }, { guid, videoLibraryId: Number(libraryId), status: 0 });
         });
         return;
       }
       const video = videos.get(parts[3]);
       if (parts[2] === 'videos' && parts.length === 4 && req.method === 'GET') {
+        if (control.failGets > 0) { control.failGets--; return send(res, 503, {}, '{}'); }
         if (!video || video.deleted) return send(res, 404, { 'Content-Type': 'application/json' }, { message: 'Not found' });
-        if (video.status >= 1 && video.status < 4) {
+        if (video.status === 1 && (video.uploadedSeen ?? 0) < control.uploadedPolls) {
+          video.uploadedSeen = (video.uploadedSeen ?? 0) + 1;
+        } else if (video.status >= 1 && video.status < 4) {
           video.polls++;
           if (video.polls > control.processingPolls) video.status = control.failProcessing ? 5 : 4;
           else video.status = 3;

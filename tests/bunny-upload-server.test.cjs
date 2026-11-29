@@ -5,6 +5,7 @@ const path = require('node:path');
 const os = require('node:os');
 const test = require('node:test');
 const { loadTs } = require('./load-ts.cjs');
+const { fakeBunnyOperations } = require('./helpers/fake-bunny-operations.cjs');
 
 const VIDEO = '11111111-2222-3333-4444-555555555555';
 const OTHER = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
@@ -16,7 +17,7 @@ const USER = { id: 'instructor-1', role: 'INSTRUCTOR' };
 const VIDEO_FILE = { name: 'lesson.mp4', size: 50 * 1024 * 1024, type: 'video/mp4' };
 const SCOPE = { operationId: '11111111-1111-4111-8111-111111111111', courseId: 'course-a', purpose: 'lesson', file: VIDEO_FILE };
 
-async function harness(t, { user = USER, owner = USER.id, responder = async () => { throw Error('Unexpected Bunny request'); } } = {}) {
+async function harness(t, { user = USER, owner = USER.id, responder = async () => { throw Error('Unexpected Bunny request'); }, operations = fakeBunnyOperations() } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'kq-bunny-test-'));
   const old = Object.fromEntries(['BUNNY_LIBRARY_ID', 'BUNNY_API_KEY', 'BUNNY_UPLOAD_STATE_DIR'].map(key => [key, process.env[key]]));
   process.env.BUNNY_LIBRARY_ID = LIBRARY;
@@ -34,10 +35,10 @@ async function harness(t, { user = USER, owner = USER.id, responder = async () =
   const mocks = {
     'next-auth': { getServerSession: async () => user ? { user } : null },
     '@/lib/auth': { authOptions: {} },
-    '@/lib/db': { prisma: { user: { findUnique: async ({ where }) => where.id === 'admin' ? { id: 'admin', role: 'ADMIN', adminPermissions: ['DASHBOARD','USERS','USER_BANNING','COURSES','COURSE_PUBLISHING','PAYMENTS','WALLETS','CERTIFICATES','LIVE_CLASSES','MODERATION','SETTINGS','ADMINISTRATORS'] } : user }, course: { findUnique: async () => owner === null ? null : { instructorId: owner } } } },
+    '@/lib/db': { prisma: { user: { findUnique: async ({ where }) => where.id === 'admin' ? { id: 'admin', role: 'ADMIN', adminPermissions: ['DASHBOARD','USERS','USER_BANNING','COURSES','COURSE_PUBLISHING','PAYMENTS','WALLETS','CERTIFICATES','LIVE_CLASSES','MODERATION','SETTINGS','ADMINISTRATORS'] } : user }, course: { findUnique: async () => owner === null ? null : { instructorId: owner } }, bunnyUploadOperation: operations } },
   };
   const helpers = loadTs('../src/lib/bunny-upload-server.ts', mocks);
-  return { helpers, calls,
+  return { helpers, calls, operations, directory, mocks,
     reloadCreate: () => loadTs('../src/app/api/bunny/create-video/route.ts', mocks).POST,
     create: loadTs('../src/app/api/bunny/create-video/route.ts', mocks).POST,
     refresh: loadTs('../src/app/api/bunny/refresh-upload/route.ts', mocks).POST,
@@ -240,42 +241,142 @@ test('server save guard refuses an uploaded but processing video', async t => {
   await assert.rejects(helpers.assertBunnyVideoReady(`https://iframe.mediadelivery.net/embed/${LIBRARY}/${VIDEO}`), error => error.status === 409);
 });
 
-test('POSIX operation claims must reach durable storage before any upstream video creation', async () => {
-  const platform = Object.getOwnPropertyDescriptor(process, 'platform');
-  Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
-  try {
-    for (const failSync of [true, false]) {
-      const events = [];
-      const { createOrGetBunnyOperation } = loadTs('../src/lib/bunny-upload-operations.ts', {
-        'node:fs/promises': {
-          mkdir: async () => {},
-          open: async (filename, flags) => ({
-            writeFile: async () => { events.push('write'); },
-            sync: async () => {
-              if (flags === 'r') {
-                events.push('directory-sync');
-                if (failSync) throw Object.assign(Error('disk I/O failure'), { code: 'EIO' });
-              } else events.push('file-sync');
-            },
-            close: async () => {},
-          }),
-          rename: async () => { events.push('rename'); },
-        },
-      });
-      const operation = createOrGetBunnyOperation({ userId: USER.id, libraryId: LIBRARY, ...SCOPE, title: 'Lesson' }, async () => {
-        events.push('upstream-create');
-        return VIDEO;
-      });
-      if (failSync) {
-        await assert.rejects(operation, /disk I\/O failure/);
-        assert.equal(events.includes('upstream-create'), false);
-      } else {
-        assert.equal((await operation).videoId, VIDEO);
-        assert.ok(events.indexOf('file-sync') < events.indexOf('upstream-create'));
-        assert.ok(events.indexOf('directory-sync') < events.indexOf('upstream-create'));
-        assert.equal(events.at(-2), 'rename');
-        assert.equal(events.at(-1), 'directory-sync');
-      }
-    }
-  } finally { Object.defineProperty(process, 'platform', platform); }
+test('V3: the database claim exists before any upstream video creation; a failed claim never reaches Bunny', async t => {
+  const events = [];
+  const operations = fakeBunnyOperations();
+  const create = operations.create.bind(operations);
+  let failClaim = true;
+  operations.create = async args => { events.push('claim'); if (failClaim) throw Object.assign(Error('database unavailable'), { code: 'P1001' }); return create(args); };
+  const { create: route, calls } = await harness(t, { operations, responder: async (_url, init) => { events.push(init.method ?? 'GET'); return pending(); } });
+  assert.equal((await route(request({ ...SCOPE, title: 'Lesson' }))).status, 500);
+  assert.deepEqual(events, ['claim']);
+  assert.equal(calls.length, 0);
+  failClaim = false;
+  assert.equal((await route(request({ ...SCOPE, title: 'Lesson' }))).status, 200);
+  assert.deepEqual(events, ['claim', 'claim', 'POST']);
+  assert.equal(operations.rows[0].videoId, VIDEO);
+  assert.equal(operations.rows[0].status, 'CREATED');
+});
+
+test('V3: a redeploy that lost BUNNY_UPLOAD_STATE_DIR keeps the same video for the same operation', async t => {
+  const operations = fakeBunnyOperations();
+  const first = await harness(t, { operations, responder: async () => pending() });
+  const a = await (await first.create(request({ ...SCOPE, title: 'Lesson' }))).json();
+  // New container: empty state directory, fresh modules; the database survived.
+  await rm(first.directory, { recursive: true, force: true });
+  const second = await harness(t, { operations, responder: async () => pending() });
+  const b = await (await second.create(request({ ...SCOPE, title: 'Lesson' }))).json();
+  assert.equal(b.videoId, a.videoId);
+  assert.equal(second.calls.filter(([, init]) => init.method === 'POST').length, 0);
+  assert.equal(operations.rows.length, 1);
+});
+
+test('V3: a V2 file record is imported read-only (same video, no create, files kept)', async t => {
+  const { create, calls, directory, operations } = await harness(t, { responder: async () => pending() });
+  const legacy = path.join(directory, createHash('sha256').update(USER.id).digest('hex'), SCOPE.operationId);
+  const { mkdir, writeFile, readFile } = require('node:fs/promises');
+  await mkdir(legacy, { recursive: true });
+  await writeFile(path.join(legacy, 'operation.json'), JSON.stringify({ userId: USER.id, libraryId: LIBRARY, operationId: SCOPE.operationId, courseId: 'course-a', purpose: 'lesson', title: 'Lesson' }));
+  await writeFile(path.join(legacy, 'video.json'), JSON.stringify({ videoId: VIDEO }));
+  const body = await (await create(request({ ...SCOPE, title: 'Lesson' }))).json();
+  assert.equal(body.videoId, VIDEO);
+  assert.equal(calls.filter(([, init]) => init.method === 'POST').length, 0);
+  assert.equal(operations.rows[0].videoId, VIDEO);
+  assert.equal(JSON.parse(await readFile(path.join(legacy, 'video.json'), 'utf8')).videoId, VIDEO, 'V2 files are never deleted');
+});
+
+test('V3: an uncertain create is settled from Bunny after the grace period (adopted, never created twice)', async t => {
+  let posts = 0;
+  const listed = [];
+  const { create } = await harness(t, { responder: async (url, init) => {
+    if (init.method === 'POST') { posts++; throw Error('connection lost after POST'); }
+    if (/\/videos\?/.test(String(url))) { listed.push(String(url)); return Response.json({ items: [{ guid: VIDEO, title: 'Lesson', videoLibraryId: Number(LIBRARY), status: 0, dateUploaded: new Date(NOW * 1000).toISOString().replace('Z', '') }] }); }
+    return pending();
+  } });
+  assert.equal((await create(request({ ...SCOPE, title: 'Lesson' }))).status, 500);
+  const early = await create(request({ ...SCOPE, title: 'Lesson' }));
+  assert.equal(early.status, 409);
+  assert.equal((await early.json()).code, 'create_uncertain');
+  t.mock.method(Date, 'now', () => (NOW + 120) * 1000);
+  const settled = await create(request({ ...SCOPE, title: 'Lesson' }));
+  assert.equal(settled.status, 200);
+  assert.equal((await settled.json()).videoId, VIDEO);
+  assert.equal(posts, 1);
+  assert.equal(listed.length, 1);
+  assert.match(listed[0], /search=Lesson/);
+});
+
+test('V3: Bunny has no video for an uncertain create -> one bounded retry; two candidates -> needs review', async t => {
+  let posts = 0;
+  let items = [];
+  const { create, operations } = await harness(t, { responder: async (url, init) => {
+    if (init.method === 'POST') { posts++; if (posts === 1) throw Error('lost'); return pending(); }
+    if (/\/videos\?/.test(String(url))) return Response.json({ items });
+    return pending();
+  } });
+  assert.equal((await create(request({ ...SCOPE, title: 'Lesson' }))).status, 500);
+  t.mock.method(Date, 'now', () => (NOW + 120) * 1000);
+  assert.equal((await create(request({ ...SCOPE, title: 'Lesson' }))).status, 200);
+  assert.equal(posts, 2);
+  assert.equal(operations.rows[0].createAttempts, 2);
+  // A different operation whose lost create left TWO matching videos is never guessed.
+  const other = { ...SCOPE, operationId: '22222222-2222-4222-8222-222222222222' };
+  posts = 0;
+  t.mock.method(Date, 'now', () => NOW * 1000);
+  const { create: create2 } = await harness(t, { operations, responder: async (url, init) => {
+    if (init.method === 'POST') { posts++; throw Error('lost'); }
+    if (/\/videos\?/.test(String(url))) return Response.json({ items });
+    return pending();
+  } });
+  assert.equal((await create2(request({ ...other, title: 'Twin' }))).status, 500);
+  items = [OTHER, '33333333-3333-4333-8333-333333333333'].map(guid => ({ guid, title: 'Twin', videoLibraryId: Number(LIBRARY), status: 0, dateUploaded: new Date(NOW * 1000).toISOString() }));
+  t.mock.method(Date, 'now', () => (NOW + 120) * 1000);
+  const review = await create2(request({ ...other, title: 'Twin' }));
+  assert.equal(review.status, 409);
+  assert.equal((await review.json()).code, 'needs_review');
+  assert.equal(posts, 1);
+  assert.equal(operations.rows.find(r => r.operationId === other.operationId).status, 'NEEDS_REVIEW');
+});
+
+test('V3: refresh/status keep the operation in step with Bunny (uploaded vs processing vs ready) and report stores the session', async t => {
+  let status = 0;
+  const { create, refresh, status: statusRoute, operations, mocks, proof } = await harness(t, { responder: async () => pending({ status }) });
+  await create(request({ ...SCOPE, title: 'Lesson' }));
+  const report = loadTs('../src/app/api/bunny/upload-report/route.ts', mocks).POST;
+  process.env.BUNNY_API_BASE_URL = '';
+  const ok = await report(request(payload(proof(), { uploadUrl: 'https://video.bunnycdn.com/tusupload/abc123', sessionExpireTime: NOW + 86400, offset: 1024 })));
+  assert.equal(ok.status, 200);
+  assert.equal(operations.rows[0].status, 'UPLOADING');
+  assert.equal(operations.rows[0].tusUploadUrl, 'https://video.bunnycdn.com/tusupload/abc123');
+  assert.equal(operations.rows[0].uploadedBytes, 1024n);
+  // A foreign host is never stored as the session.
+  await report(request(payload(proof(), { uploadUrl: 'https://evil.test/tusupload/abc', sessionExpireTime: NOW + 86400, offset: 2048 })));
+  assert.equal(operations.rows[0].tusUploadUrl, 'https://video.bunnycdn.com/tusupload/abc123');
+  status = 1;
+  const uploaded = await (await statusRoute(request(payload(proof())))).json();
+  assert.equal(uploaded.phase, 'uploaded');
+  assert.equal(uploaded.state, 'processing', 'V2 meaning of state is unchanged');
+  assert.equal(operations.rows[0].status, 'UPLOADED');
+  assert.equal(operations.rows[0].tusUploadUrl, null);
+  status = 3;
+  await refresh(request(payload(proof())));
+  assert.equal(operations.rows[0].status, 'PROCESSING');
+  status = 4;
+  await statusRoute(request(payload(proof())));
+  assert.equal(operations.rows[0].status, 'READY');
+  status = 3;
+  await statusRoute(request(payload(proof())));
+  assert.equal(operations.rows[0].status, 'READY', 'never moves backwards');
+  delete process.env.BUNNY_API_BASE_URL;
+});
+
+test('V3: errors carry a stable diagnostic code and never the Bunny key', async t => {
+  const { create, refresh } = await harness(t, { responder: async () => pending() });
+  const bad = await refresh(request(payload('forged.proof')));
+  const body = await bad.json();
+  assert.equal(bad.status, 403);
+  assert.equal(body.code, 'resume_token_invalid');
+  const big = await create(request({ ...SCOPE, title: 'Lesson', file: { ...VIDEO_FILE, size: 40 * 1024 ** 3 } }));
+  assert.equal((await big.json()).code, 'file_too_large');
+  assert.ok(!JSON.stringify(body).includes(KEY));
 });

@@ -11,6 +11,8 @@ const { randomUUID, createHash } = require('node:crypto');
 const { test, before, after } = require('node:test');
 const { loadTs } = require('./load-ts.cjs');
 const { startBunnySimulator } = require('./helpers/bunny-simulator.cjs');
+const { fakeBunnyOperations } = require('./helpers/fake-bunny-operations.cjs');
+const operations = fakeBunnyOperations();
 
 const OWNER = { id: 'teacher-owner', role: 'INSTRUCTOR' };
 let sim;
@@ -40,6 +42,7 @@ function load({ user = OWNER, courseOwner = OWNER.id, lessons = [] } = {}) {
       course: { findUnique: async ({ where }) => (where.id === 'course-1' ? { instructorId: courseOwner } : null) },
       lesson: { findFirst: async ({ where }) => lessons.find(l => l.videoUrl.toLowerCase().includes(where.videoUrl.contains)
         && (!where.NOT || l.id !== where.NOT.id)) ?? null },
+      bunnyUploadOperation: operations,
     } },
   };
   return loadTs('../src/lib/bunny-upload-server.ts', mocks);

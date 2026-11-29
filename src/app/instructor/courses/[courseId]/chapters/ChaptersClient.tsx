@@ -8,6 +8,7 @@ import { BunnyUploadPaused, useBunnyUpload } from '@/hooks/use-bunny-upload';
 import { BunnyUploadStatus } from '@/components/BunnyUploadStatus';
 import { AttachmentLinks } from '@/components/AttachmentLinks';
 import { LessonVideoEditor } from '@/components/LessonVideoEditor';
+import { BunnyUploadsPanel } from '@/components/BunnyUploadsPanel';
 import CourseTaxonomyEditor from '@/components/course/CourseTaxonomyEditor';
 import CourseDetailsEditor from '@/components/course/CourseDetailsEditor';
 import CourseReviewStatus from '@/components/course/CourseReviewStatus';
@@ -269,6 +270,7 @@ export default function ChaptersClient({ course }: { course: any }) {
           </div>
         </div>
         
+        <BunnyUploadsPanel courseId={course.id} onLinked={() => router.refresh()} />
         {lessonSuccess && <p role="status" style={{ padding: '1rem', background: 'rgba(203,161,83,0.08)', border: '1px solid rgba(203,161,83,0.25)', borderRadius: '10px', color: 'var(--primary)', marginBottom: '1rem' }}>{lessonSuccess}</p>}
         {renderAttachments(course.attachments)}
 

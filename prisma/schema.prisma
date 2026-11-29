@@ -1621,3 +1621,46 @@ model LiveAccessRevocation {
   @@index([status, nextAttemptAt])
   @@index([userId, livekitRoom, status])
 }
+
+/// Bunny Upload V3: the durable record of one direct-to-Bunny upload (operation id -> Bunny video).
+/// Lives in the database so a redeploy or a restarted container never loses which Bunny video belongs to
+/// which upload (the cause of duplicate videos). Holds metadata only, never the Bunny API key or video bytes.
+/// No foreign keys: deleting a user/course/lesson never erases the trace of a Bunny video that exists.
+model BunnyUploadOperation {
+  id              String    @id @default(cuid())
+  operationId     String // client UUID, stable across retries, reloads and redeploys
+  userId          String
+  libraryId       String
+  courseId        String?
+  purpose         String // lesson | preview | short
+  title           String
+  fileName        String?
+  fileSize        BigInt?
+  fileType        String?
+  fileFingerprint String? // digest of file samples + metadata (finds a resumable upload after the browser lost it)
+  status          String    @default("CREATING") // CREATING | CREATED | UPLOADING | UPLOADED | PROCESSING | READY | LINKED | FAILED | NEEDS_REVIEW | CANCELLED
+  videoId         String?   @unique
+  createAttempts  Int       @default(1)
+  tusUploadUrl    String?
+  tusExpiresAt    DateTime?
+  uploadedBytes   BigInt    @default(0)
+  bunnyStatus     Int?
+  linkIntent      Json? // { kind: 'lesson-update', lessonId } | { kind: 'lesson-create', chapterId, saveId }
+  autoLink        Boolean   @default(false)
+  linkedLessonId  String?
+  linkAttempts    Int       @default(0)
+  checks          Int       @default(0)
+  nextCheckAt     DateTime?
+  lastErrorCode   String?
+  lastError       String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  uploadedAt      DateTime?
+  readyAt         DateTime?
+  linkedAt        DateTime?
+
+  @@unique([userId, operationId])
+  @@index([userId, courseId, status])
+  @@index([status, nextCheckAt])
+  @@index([userId, fileFingerprint])
+}

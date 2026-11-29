@@ -30,8 +30,12 @@ export function LessonVideoEditor({ courseId, chapterId, lesson, onClose, onSave
   const [error, setError] = useState('');
   const [phase, setPhase] = useState<'uploading' | 'saving' | 'linking' | null>(null);
   const saving = useRef(false);
-  const operationId = useRef<string | null>(null);
-  const upload = useBunnyUpload({ courseId, purpose: 'lesson', target: lesson ? `lesson:${lesson.id}` : undefined });
+  // The save id of a NEW lesson exists before the upload starts: the server can then create exactly this
+  // lesson later (same id as this page's own save), if the instructor continues in the background.
+  const [saveId] = useState(() => crypto.randomUUID());
+  const operationId = useRef<string | null>(saveId);
+  const upload = useBunnyUpload({ courseId, purpose: 'lesson', target: lesson ? `lesson:${lesson.id}` : undefined,
+    link: lesson ? { kind: 'lesson-update', lessonId: lesson.id } : { kind: 'lesson-create', chapterId, saveId } });
   const busy = phase !== null;
 
   useEffect(() => {
@@ -112,7 +116,9 @@ export function LessonVideoEditor({ courseId, chapterId, lesson, onClose, onSave
       });
       const data = await response.json().catch(() => null);
       if (!response.ok || !data?.lesson?.id) {
-        setError(typeof data?.error === 'string' ? data.error : 'تعذّر حفظ الدرس، يرجى المحاولة مجدداً');
+        const reason = typeof data?.error === 'string' ? data.error : 'تعذّر حفظ الدرس، يرجى المحاولة مجدداً';
+        // The Ready video is kept: saving again (or "link now" in the uploads list) never re-uploads it.
+        setError(replaceVideo && source === 'file' ? `${reason} الفيديو جاهز ومحفوظ؛ أعد الحفظ دون رفعه مجدداً، أو اربطه لاحقاً من «عمليات رفع الفيديو».` : reason);
         return;
       }
       if (replaceVideo && source === 'file') upload.complete();
@@ -180,7 +186,11 @@ export function LessonVideoEditor({ courseId, chapterId, lesson, onClose, onSave
             </fieldset>
           )}
 
-          {replaceVideo && source === 'file' && <BunnyUploadStatus state={upload.state} progress={upload.progress} detail={upload.detail} onPause={upload.pause} onCancel={upload.cancel} busy={busy} />}
+          {replaceVideo && source === 'file' && <BunnyUploadStatus state={upload.state} progress={upload.progress} detail={upload.detail} onPause={upload.pause} onCancel={upload.cancel}
+            error={upload.error} busy={busy}
+            onBackground={async () => {
+              if (await upload.continueInBackground()) onSaved('اكتمل رفع الملف. ستجهّز المنصة الفيديو وتربطه بالدرس تلقائياً فور جاهزيته؛ تابع حالته في «عمليات رفع الفيديو».');
+            }} />}
           {error && <p role="alert" className={styles.error}>{error}</p>}
           {busy && <p role="status" aria-live="polite" className={styles.hint}>{phase === 'linking' ? 'جاري ربط الفيديو بالدرس...' : phase === 'uploading' ? upload.state === 'Processing' ? 'جاري تجهيز الفيديو للمشاهدة...' : 'جاري رفع الفيديو...' : 'جاري حفظ الدرس...'}</p>}
           <div className={styles.actions}>
