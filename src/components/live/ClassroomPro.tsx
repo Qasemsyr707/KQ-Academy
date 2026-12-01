@@ -248,7 +248,10 @@ const QUALITY: Record<string, { label: string; color: string }> = {
 /** Connection state, own network quality and the real number of other people in the room. */
 export function ClassroomStatus() {
   const state = useConnectionState();
-  const { quality } = useConnectionQualityIndicator();
+  // Explicit participant: these components render under RoomContext only (no ParticipantContext), where the
+  // hook would otherwise throw "No participant provided" and take down the whole classroom UI.
+  const { localParticipant } = useLocalParticipant();
+  const { quality } = useConnectionQualityIndicator({ participant: localParticipant });
   const remote = useRemoteParticipants();
   const q = QUALITY[quality] ?? { label: 'غير معروفة', color: '#bdb5a6' };
   const stateLabel = state === ConnectionState.Connected ? 'متصل' : state === ConnectionState.Reconnecting || state === ConnectionState.SignalReconnecting
@@ -273,7 +276,8 @@ const QUALITY_KEY: Record<string, Quality> = {
 /** Reconnecting / reconnected / weak own network — see connection-notice.ts for the rules. */
 export function ReconnectingBanner() {
   const state = STATE_KEY[useConnectionState()] ?? 'disconnected';
-  const quality = QUALITY_KEY[useConnectionQualityIndicator().quality] ?? 'unknown';
+  const { localParticipant } = useLocalParticipant();
+  const quality = QUALITY_KEY[useConnectionQualityIndicator({ participant: localParticipant }).quality] ?? 'unknown';
   const [poorSince, setPoorSince] = useState<number | null>(null);
   const [reconnectedAt, setReconnectedAt] = useState<number | null>(null);
   const [now, setNow] = useState(0);
