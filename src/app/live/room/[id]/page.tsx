@@ -1,19 +1,21 @@
 'use client';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { LiveKitRoom, RoomAudioRenderer, useRoomContext } from '@livekit/components-react';
+import { RoomAudioRenderer, useRoomContext } from '@livekit/components-react';
 import { AnnouncementBanner, BreakoutHostPanel, BreakoutStudentRoom, BreakoutVisit, useBreakoutMe, type MyBreakout } from '@/components/live/breakout/Breakout';
 import '@livekit/components-styles';
-import { DisconnectReason } from 'livekit-client';
 import { Loader2, PanelLeft, Radio } from 'lucide-react';
 import { ChatBox, LiveNotice, useLiveChat } from '@/components/live/LiveRoomParts';
-import { Reactions, ShareClassButton, WhenLiveConnected, useClassEvents } from '@/components/live/ClassroomInteractions';
+import { Reactions, ShareClassButton, useClassEvents } from '@/components/live/ClassroomInteractions';
+import { BrowserSupportNotice, ConnectionScreen } from '@/components/live/LiveConnectionHelp';
+import { LiveRoomProvider, fetchLiveToken, useLiveConnection } from '@/components/live/useLiveConnection';
+import type { Failure } from '@/lib/live-connection';
 import { RecordingNotice, useRecordingNotice } from '@/components/live/recording/ClassroomRecording';
 import { HostActivityPanel, QaPanel, StudentActivityOverlay, StudentActivityTab, useActivity } from '@/components/live/activity/ClassroomActivity';
 import { ClassroomMainStage, StageModeSwitch, useClassroomBoard, useStageMode } from '@/components/live/whiteboard/ClassroomBoard';
 import { BoardPermissions } from '@/components/live/whiteboard/Whiteboard';
 import {
-  ClassroomPreJoin, ClassroomStage, ClassroomStatus, ConnectingScreen, DeviceSettings, HandButton, KQC_CSS, LeaveButton, MediaToggles,
+  ClassroomPreJoin, ClassroomStage, ClassroomStatus, DeviceSettings, HandButton, KQC_CSS, LeaveButton, MediaToggles,
   ParticipantsPanel, ReconnectingBanner, SidePanel, ViewSwitcher, roomOptionsFor, useClassroomPanel, useClassroomSettings,
   useClassroomShortcuts, type ClassroomSettings, type JoinChoices, type StageView,
 } from '@/components/live/ClassroomPro';
@@ -68,7 +70,7 @@ function ViewerRoom({ liveId, initialSettings, assistant, onLeave, breakout }: {
         <div className="kqc-row">
           <StageModeSwitch mode={mode} setMode={setMode} />
           {mode === 'video' && <ViewSwitcher view={view} setView={setView} />}
-          <LeaveButton onLeave={() => { void room.disconnect(); onLeave(); }} />
+          <LeaveButton onLeave={onLeave} />
         </div>
       </header>
       <ReconnectingBanner />
@@ -102,33 +104,34 @@ function ViewerRoom({ liveId, initialSettings, assistant, onLeave, breakout }: {
 }
 
 type Gate = { title: string; message: string; poll: boolean } | null;
+const TOKEN_REUSE_MS = 60_000;
 
 export default function LiveRoomPage() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
-  const [token, setToken] = useState('');
-  const [serverUrl, setServerUrl] = useState('');
+  const [ready, setReady] = useState(false);
   const [settings, setSettings] = useState<ClassroomSettings | null>(null);
   const [assistant, setAssistant] = useState(false);
   const [error, setError] = useState('');
   const [gate, setGate] = useState<Gate>(null);
   const [ended, setEnded] = useState<{ title: string; message: string; rejoin: boolean } | null>(null);
   const [choices, setChoices] = useState<JoinChoices | null>(null);
-  const [connectError, setConnectError] = useState('');
-  const [attempt, setAttempt] = useState(0);
-  const retries = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const alive = useRef(true);
   const loadRef = useRef<() => void>(() => undefined);
+  /** The admission check's token is reused only while fresh (tokens live 5 minutes; pre-join can take longer). */
+  const prefetched = useRef<{ token: string; serverUrl: string; at: number } | null>(null);
+  const tokenUrl = `/api/live/token?id=${encodeURIComponent(id)}`;
 
+  // Admission: host not connected yet (425) and the waiting room (202) are polled; nothing connects meanwhile.
   const load = useCallback(() => {
     clearTimeout(timer.current);
-    fetch(`/api/live/token?id=${encodeURIComponent(id)}`, { cache: 'no-store' })
+    fetch(tokenUrl, { cache: 'no-store' })
       .then(r => r.json().then(d => ({ status: r.status, d })))
       .then(({ status, d }) => {
         if (!alive.current) return;
-        // 425: host not connected yet. 202: waiting room. Both are checked again automatically.
         if (status === 425 || status === 202) {
+          setReady(false);
           setGate(status === 425 ? { title: 'لم يبدأ البث بعد', message: 'ستنضم تلقائياً فور اتصال المدرّب. يمكنك إبقاء هذه الصفحة مفتوحة.', poll: true }
             : { title: 'غرفة الانتظار', message: d.error || 'سيسمح لك المدرّب بالدخول قريباً.', poll: true });
           timer.current = setTimeout(() => loadRef.current(), status === 202 ? 5000 : WAIT_POLL_MS);
@@ -136,55 +139,63 @@ export default function LiveRoomPage() {
         }
         setGate(null);
         if (status !== 200 || !d.token) { setError(d.error || 'تعذّر الانضمام للبث'); return; }
-        setServerUrl(d.serverUrl); setSettings(d.settings ?? null); setAssistant(d.seatRole === 'assistant'); setToken(d.token);
+        prefetched.current = { token: d.token, serverUrl: d.serverUrl, at: Date.now() };
+        setSettings(d.settings ?? null); setAssistant(d.seatRole === 'assistant'); setReady(true);
       })
-      .catch(() => { if (alive.current) setError('تعذّر الاتصال بالخادم'); });
-  }, [id]);
+      .catch(() => { if (alive.current) setError('تعذّر الاتصال بموقع الأكاديمية'); });
+  }, [tokenUrl]);
   useEffect(() => { loadRef.current = load; }, [load]);
   useEffect(() => { alive.current = true; const first = setTimeout(load, 0); return () => { clearTimeout(first); alive.current = false; clearTimeout(timer.current); }; }, [load]);
 
-  const rejoin = useCallback(() => { setEnded(null); setConnectError(''); setToken(''); setAttempt(a => a + 1); load(); }, [load]);
-  // Where the server says this student is. Leaving a group returns to the class with a fresh main token.
-  const onBreakoutMode = useCallback((mode: 'main' | 'room') => { if (mode === 'main') rejoin(); }, [rejoin]);
-  const breakout = useBreakoutMe(id, onBreakoutMode);
+  // Where the server says this student is. In a group, the class connection is closed on purpose (not retried);
+  // back in the class, a new connection with a fresh token is opened.
+  const breakout = useBreakoutMe(id);
+  const inGroup = breakout.me?.mode === 'room' && !!breakout.me.room;
 
-  const onDisconnected = useCallback((reason?: DisconnectReason) => {
-    if (reason === DisconnectReason.CLIENT_INITIATED) return;
-    if (reason === DisconnectReason.ROOM_DELETED) { setEnded({ title: 'انتهت الحصة', message: 'أنهى المدرّب هذه الحصة.', rejoin: false }); return; }
-    if (reason === DisconnectReason.PARTICIPANT_REMOVED) { setEnded({ title: 'خرجت من الحصة', message: 'أزالك المدرّب من هذه الحصة.', rejoin: false }); return; }
-    if (reason === DisconnectReason.DUPLICATE_IDENTITY) { setEnded({ title: 'الحصة مفتوحة في مكان آخر', message: 'دخلت بحسابك من نافذة أو جهاز آخر.', rejoin: true }); return; }
-    // A temporary network loss is not the end of the class: get a fresh token and reconnect.
-    if (retries.current < 3) { retries.current += 1; setTimeout(rejoin, 2000 * retries.current); return; }
-    setEnded({ title: 'انقطع الاتصال', message: 'تعذّرت إعادة الاتصال تلقائياً. تحقق من الشبكة ثم أعد المحاولة؛ الحصة ما زالت قائمة.', rejoin: true });
-  }, [rejoin]);
+  const fetchToken = useCallback(async (signal: AbortSignal) => {
+    const fresh = prefetched.current;
+    prefetched.current = null;
+    if (fresh && Date.now() - fresh.at < TOKEN_REUSE_MS) return fresh;
+    const r = await fetchLiveToken(tokenUrl, signal);
+    setAssistant(r.data.seatRole === 'assistant');
+    return r;
+  }, [tokenUrl]);
+
+  const onFailed = useCallback((f: Failure) => {
+    if (f.kind === 'token-denied' && (f.status === 425 || f.status === 202)) { setReady(false); loadRef.current(); return; }
+    if (f.kind === 'token-denied') { setError(f.message); return; }
+    if (f.kind === 'ended') { setEnded({ title: 'انتهت الحصة', message: 'أنهى المدرّب هذه الحصة.', rejoin: false }); return; }
+    if (f.kind === 'removed') { setEnded({ title: 'خرجت من الحصة', message: 'أزالك المدرّب من هذه الحصة.', rejoin: false }); return; }
+    if (f.kind === 'duplicate') setEnded({ title: 'الحصة مفتوحة في مكان آخر', message: 'دخلت بحسابك من نافذة أو جهاز آخر.', rejoin: true });
+  }, []);
 
   const options = useMemo(() => (choices ? roomOptionsFor(choices) : undefined), [choices]);
+  const conn = useLiveConnection({ sessionKey: `room:${id}`, enabled: ready && !!choices && !inGroup && !ended && !error,
+    fetchToken, roomOptions: options, onFailed });
+  const { room, status, leave } = conn;
   const back = <button type="button" className="btn btn-solid" onClick={() => router.push('/live')}>العودة للبثوث</button>;
 
   if (ended) return <LiveNotice title={ended.title} message={ended.message}
-    action={ended.rejoin ? <div style={{ display: 'flex', gap: 10 }}><button type="button" className="btn btn-solid" onClick={() => { retries.current = 0; rejoin(); }}>إعادة الدخول</button>{back}</div> : back} />;
+    action={ended.rejoin ? <div style={{ display: 'flex', gap: 10 }}><button type="button" className="btn btn-solid" onClick={() => setEnded(null)}>إعادة الدخول</button>{back}</div> : back} />;
   if (error) return <LiveNotice title="لا يمكن الانضمام للبث" message={error} action={back} />;
   if (gate) return <LiveNotice title={gate.title} message={gate.message} action={<Loader2 size={40} color="var(--primary)" className="kq-spin" />} />;
-  if (!token) return <LiveNotice title="جاري الاتصال بالبث" message="نتحقق من اشتراكك في الكورس…" action={<Loader2 size={40} color="var(--primary)" className="kq-spin" />} />;
-  if (!choices) return <ClassroomPreJoin title="الاستعداد لدخول الحصة" role="student" onJoin={setChoices} />;
+  if (!ready) return <LiveNotice title="جاري الاتصال بالبث" message="نتحقق من اشتراكك في الكورس…" action={<Loader2 size={40} color="var(--primary)" className="kq-spin" />} />;
+  if (!choices) return <BrowserSupportNotice role="student"><ClassroomPreJoin title="الاستعداد لدخول الحصة" role="student" onJoin={setChoices} /></BrowserSupportNotice>;
 
-  // In a group: the class connection is not mounted at all (one LiveKit connection, one audio source).
-  if (breakout.me?.mode === 'room' && breakout.me.room) {
+  // In a group: the class connection is not open at all (one LiveKit connection, one audio source).
+  if (inGroup && breakout.me) {
     return <BreakoutStudentRoom liveId={id} me={breakout.me} offset={breakout.offset} choices={choices} reload={breakout.reload} />;
   }
 
+  if (!room || (status !== 'connected' && status !== 'reconnecting')) {
+    return <ConnectionScreen status={status} failure={conn.failure} retry={conn.retry} maxRetries={conn.maxRetries} nextRetryAt={conn.nextRetryAt}
+      paused={conn.paused} role="student" onRetry={conn.retryNow} />;
+  }
   return (
     // Students join without publishing; the host grants sources on the LiveKit server when needed.
-    <LiveKitRoom key={attempt} serverUrl={serverUrl} token={token} connect options={options} video={false} audio={false}
-      onConnected={() => { retries.current = 0; setConnectError(''); }}
-      onDisconnected={onDisconnected}
-      onError={e => setConnectError(`خطأ في الاتصال بخادم البث: ${e.message}`)}>
-      <WhenLiveConnected>
-        <ViewerRoom liveId={id} initialSettings={settings} assistant={assistant} breakout={breakout.me}
-          onLeave={() => setEnded({ title: 'غادرت الحصة', message: 'يمكنك العودة ما دامت الحصة قائمة.', rejoin: true })} />
-      </WhenLiveConnected>
-      <ConnectingScreen error={connectError} renderError={message => <><p role="alert" style={{ color: '#fca5a5' }}>{message}</p>
-        <button type="button" className="btn btn-solid" onClick={() => { retries.current = 0; rejoin(); }}>إعادة المحاولة</button></>} />
-    </LiveKitRoom>
+    <LiveRoomProvider key={conn.roomSeq} room={room}>
+      <ViewerRoom liveId={id} initialSettings={settings} assistant={assistant} breakout={breakout.me}
+        onLeave={() => { leave(); setEnded({ title: 'غادرت الحصة', message: 'يمكنك العودة ما دامت الحصة قائمة.', rejoin: true }); }} />
+    </LiveRoomProvider>
   );
 }

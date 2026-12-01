@@ -27,6 +27,8 @@ export const RATE_RULES = {
   verify: { name: 'verify', burst: 30, perMinute: 40 },
   // Rendering a certificate costs real CPU time (image + PDF).
   certificateDocument: { name: 'certificate-document', burst: 12, perMinute: 20 },
+  // Browser-side live connection reports (per signed-in user): only logged, never stored.
+  liveClientDiagnostics: { name: 'live-client-diagnostics', burst: 8, perMinute: 6 },
 } as const satisfies Record<string, RateRule>;
 
 interface Bucket { tokens: number; updated: number }

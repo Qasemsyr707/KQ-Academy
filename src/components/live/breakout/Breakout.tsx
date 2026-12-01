@@ -8,13 +8,16 @@
  * with their main microphone/camera off and the lecture audio muted locally.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { LiveKitRoom, RoomAudioRenderer, useMaybeRoomContext } from '@livekit/components-react';
-import { DisconnectReason, RoomEvent, type Participant } from 'livekit-client';
+import { RoomAudioRenderer, useMaybeRoomContext } from '@livekit/components-react';
+import { RoomEvent, type Participant } from 'livekit-client';
 import { ArrowRightLeft, Bell, Clock, DoorOpen, Hand, LifeBuoy, Loader2, Megaphone, Send, Users, X } from 'lucide-react';
 import { ClassroomStage, ClassroomStatus, KQC_CSS, MediaToggles, roomOptionsFor, type JoinChoices } from '@/components/live/ClassroomPro';
 import { Whiteboard } from '@/components/live/whiteboard/Whiteboard';
 import { useBoardSync } from '@/components/live/whiteboard/useBoardSync';
 import { StudentActivityOverlay, useActivity } from '@/components/live/activity/ClassroomActivity';
+import { ConnectionScreen } from '@/components/live/LiveConnectionHelp';
+import { LiveRoomProvider, fetchLiveToken, useLiveConnection } from '@/components/live/useLiveConnection';
+import { LiveTokenError, type Failure } from '@/lib/live-connection';
 
 /** Live polls and quizzes stay available inside a group (same server state; polled every 4 s). */
 function GroupActivity({ liveId }: { liveId: string }) {
@@ -189,7 +192,6 @@ function GroupChat({ liveId, roomId, staff }: { liveId: string; roomId: string; 
 
 // ------------------------------------------------------------------ group room (student or visiting staff)
 
-type Token = { token: string; serverUrl: string; roomId: string; name: string };
 
 function GroupInside({ liveId, roomId, name, staff, me, offset, onLeave, leaveLabel, extra }: {
   liveId: string; roomId: string; name: string; staff: boolean; me?: MyBreakout | null; offset: number; onLeave: () => void; leaveLabel: string; extra?: React.ReactNode;
@@ -262,35 +264,23 @@ function StudentGroupButtons({ liveId, me }: { liveId: string; me: MyBreakout })
 
 /**
  * Student in a group: fetches a token for the group the server assigned (never chosen here) and connects.
- * On any disconnect it asks the server where it belongs now (moved, room closed, back to class).
+ * Transient drops are retried by the connection owner (fresh token, backoff); a removal or a closed group
+ * asks the server where the student belongs now (moved, room closed, back to class).
  */
 export function BreakoutStudentRoom({ liveId, me, offset, choices, reload }: { liveId: string; me: MyBreakout; offset: number; choices: JoinChoices | null; reload: () => Promise<void> }) {
   const roomId = me.room!.id;
-  const [token, setToken] = useState<Token | null>(null);
   const [error, setError] = useState('');
-  const [attempt, setAttempt] = useState(0);
-  const retries = useRef(0);
-  useEffect(() => {
-    let alive = true;
-    const t = setTimeout(async () => {
-      const r = await fetch(`/api/live/${encodeURIComponent(liveId)}/breakout/token`, { cache: 'no-store' }).catch(() => null);
-      const d = r ? await r.json().catch(() => ({})) : {};
-      if (!alive) return;
-      if (r?.ok && d.roomId === roomId) { setToken(d); setError(''); }
-      else if (r?.status === 409) void reload();
-      else setError(d.error || 'تعذّر الانضمام للمجموعة؛ أعد المحاولة');
-    }, 0);
-    return () => { alive = false; clearTimeout(t); };
-  }, [liveId, roomId, attempt, reload]);
   const options = useMemo(() => (choices ? roomOptionsFor(choices) : undefined), [choices]);
-  const onDisconnected = (reason?: DisconnectReason) => {
-    if (reason === DisconnectReason.CLIENT_INITIATED) return;
-    // Removed/closed by the server = a move or the end of the activity: follow the server's state.
+  const fetchToken = useCallback(async (signal: AbortSignal) => {
+    const r = await fetchLiveToken(`/api/live/${encodeURIComponent(liveId)}/breakout/token`, signal, (_d, status) => { if (status === 409) void reload(); });
+    if (r.data.roomId !== roomId) { void reload(); throw new LiveTokenError(409, 'تغيّرت مجموعتك؛ نحدّث مكانك…'); }
+    return r;
+  }, [liveId, roomId, reload]);
+  const onFailed = useCallback((f: Failure) => {
     void reload();
-    if (reason !== DisconnectReason.PARTICIPANT_REMOVED && reason !== DisconnectReason.ROOM_DELETED && retries.current < 3) {
-      retries.current += 1; setTimeout(() => { setToken(null); setAttempt(a => a + 1); }, 1500 * retries.current);
-    }
-  };
+    if (f.kind === 'token-denied' && f.status !== 409) setError(f.message || 'تعذّر الانضمام للمجموعة؛ أعد المحاولة');
+  }, [reload]);
+  const conn = useLiveConnection({ sessionKey: `group:${liveId}:${roomId}`, enabled: !error, fetchToken, roomOptions: options, onFailed });
   const leave = async () => {
     if (!me.session?.allowReturn) return;
     const r = await post(liveId, { action: 'return' });
@@ -298,45 +288,60 @@ export function BreakoutStudentRoom({ liveId, me, offset, choices, reload }: { l
   };
   if (error) return <div dir="rtl" className="kqc" style={{ position: 'fixed', inset: 0, display: 'grid', placeItems: 'center' }}><style>{KQC_CSS}</style>
     <div style={{ display: 'grid', gap: 10, justifyItems: 'center' }}><p role="alert">{error}</p>
-      <button type="button" className="kqc-btn" onClick={() => { setError(''); setToken(null); setAttempt(a => a + 1); }}>إعادة المحاولة</button></div></div>;
-  if (!token) return <div dir="rtl" className="kqc" style={{ position: 'fixed', inset: 0, display: 'grid', placeItems: 'center' }}><style>{KQC_CSS}</style>
+      <button type="button" className="kqc-btn" onClick={() => setError('')}>إعادة المحاولة</button></div></div>;
+  if (conn.room && (conn.status === 'connected' || conn.status === 'reconnecting')) {
+    return (
+      <LiveRoomProvider key={conn.roomSeq} room={conn.room}>
+        <GroupInside liveId={liveId} roomId={roomId} name={me.room!.name} staff={false} me={me} offset={offset}
+          onLeave={() => void leave()} leaveLabel={me.session?.allowReturn ? 'العودة للفصل' : 'العودة غير متاحة'} />
+      </LiveRoomProvider>
+    );
+  }
+  if (conn.status === 'waiting' || conn.status === 'failed') {
+    return <div style={{ position: 'fixed', inset: 0, zIndex: 50 }}><ConnectionScreen status={conn.status} failure={conn.failure} retry={conn.retry} maxRetries={conn.maxRetries}
+      nextRetryAt={conn.nextRetryAt} paused={conn.paused} role="student" onRetry={conn.retryNow} /></div>;
+  }
+  return <div dir="rtl" className="kqc" style={{ position: 'fixed', inset: 0, display: 'grid', placeItems: 'center' }}><style>{KQC_CSS}</style>
     <span><Loader2 className="kq-spin" size={28} /> جارٍ الانتقال إلى {me.room!.name}…</span></div>;
-  return (
-    <LiveKitRoom key={`${roomId}:${attempt}`} serverUrl={token.serverUrl} token={token.token} connect options={options} audio={false} video={false}
-      onConnected={() => { retries.current = 0; }} onDisconnected={onDisconnected} onError={() => setError('خطأ في الاتصال بخادم البث')}>
-      <GroupInside liveId={liveId} roomId={roomId} name={me.room!.name} staff={false} me={me} offset={offset}
-        onLeave={() => void leave()} leaveLabel={me.session?.allowReturn ? 'العودة للفصل' : 'العودة غير متاحة'} />
-    </LiveKitRoom>
-  );
 }
 
 /** Host / assistant visiting a group (a second connection; the main connection stays as described above). */
 const VISIT_OPTIONS = { adaptiveStream: true, dynacast: true } as const;
 
 export function BreakoutVisit({ liveId, roomId, offset, endsAt, closingAt, onLeave }: { liveId: string; roomId: string; offset: number; endsAt: string | null; closingAt: string | null; onLeave: () => void }) {
-  const [token, setToken] = useState<Token | null>(null);
   const [error, setError] = useState('');
-  useEffect(() => {
-    let alive = true;
-    const t = setTimeout(async () => {
-      const r = await fetch(`/api/live/${encodeURIComponent(liveId)}/breakout/token?visit=${encodeURIComponent(roomId)}`, { cache: 'no-store' }).catch(() => null);
-      const d = r ? await r.json().catch(() => ({})) : {};
-      if (!alive) return;
-      if (r?.ok) setToken(d); else setError(d.error || 'تعذّرت زيارة المجموعة');
-    }, 0);
-    return () => { alive = false; clearTimeout(t); };
+  const [name, setName] = useState('');
+  const leaveRef = useRef(onLeave);
+  useEffect(() => { leaveRef.current = onLeave; }, [onLeave]);
+  const fetchToken = useCallback(async (signal: AbortSignal) => {
+    const r = await fetchLiveToken(`/api/live/${encodeURIComponent(liveId)}/breakout/token?visit=${encodeURIComponent(roomId)}`, signal);
+    setName(typeof r.data.name === 'string' ? r.data.name : '');
+    return r;
   }, [liveId, roomId]);
+  const onFailed = useCallback((f: Failure) => {
+    // The group was closed or the visitor removed: back to the class (the main connection never left).
+    if (f.kind === 'ended' || f.kind === 'removed') { leaveRef.current(); return; }
+    if (f.kind === 'token-denied') setError(f.message || 'تعذّرت زيارة المجموعة');
+  }, []);
+  // Visiting staff join with microphone and camera OFF; they decide when to speak.
+  // Same media economy as every classroom connection: only visible videos are received, at the displayed size.
+  const conn = useLiveConnection({ sessionKey: `visit:${liveId}:${roomId}`, enabled: !error, fetchToken, roomOptions: VISIT_OPTIONS, onFailed });
   if (error) return <div className="kqc" style={{ position: 'fixed', inset: 0, zIndex: 50, display: 'grid', placeItems: 'center' }} dir="rtl"><style>{KQC_CSS}</style>
     <div style={{ display: 'grid', gap: 10, justifyItems: 'center' }}><p role="alert">{error}</p><button type="button" className="kqc-btn" onClick={onLeave}>العودة للفصل الرئيسي</button></div></div>;
-  if (!token) return <div className="kqc" style={{ position: 'fixed', inset: 0, zIndex: 50, display: 'grid', placeItems: 'center' }} dir="rtl"><style>{KQC_CSS}</style><Loader2 className="kq-spin" /></div>;
+  if (!conn.room || (conn.status !== 'connected' && conn.status !== 'reconnecting')) {
+    const back = <button type="button" className="kqc-btn" onClick={onLeave} style={{ justifySelf: 'center' }}>العودة للفصل الرئيسي</button>;
+    if (conn.status === 'waiting' || conn.status === 'failed') {
+      return <div style={{ position: 'fixed', inset: 0, zIndex: 50 }}><ConnectionScreen status={conn.status} failure={conn.failure} retry={conn.retry} maxRetries={conn.maxRetries}
+        nextRetryAt={conn.nextRetryAt} paused={conn.paused} role="host" onRetry={conn.retryNow} extra={back} /></div>;
+    }
+    return <div className="kqc" style={{ position: 'fixed', inset: 0, zIndex: 50, display: 'grid', placeItems: 'center' }} dir="rtl"><style>{KQC_CSS}</style><Loader2 className="kq-spin" /></div>;
+  }
   const me: MyBreakout | null = { serverNow: '', power: 'host', mode: 'room', canRejoin: false, helpOpen: false, announcements: [], room: null,
     session: { id: '', status: 'ACTIVE', endsAt, closingAt, allowReturn: true, allowScreenShare: true } };
   return (
-    // Visiting staff join with microphone and camera OFF; they decide when to speak.
-    // Same media economy as every classroom connection: only visible videos are received, at the displayed size.
-    <LiveKitRoom serverUrl={token.serverUrl} token={token.token} connect options={VISIT_OPTIONS} audio={false} video={false} onDisconnected={reason => { if (reason !== DisconnectReason.CLIENT_INITIATED) onLeave(); }}>
-      <GroupInside liveId={liveId} roomId={roomId} name={token.name} staff me={me} offset={offset} onLeave={onLeave} leaveLabel="العودة للفصل الرئيسي" />
-    </LiveKitRoom>
+    <LiveRoomProvider key={conn.roomSeq} room={conn.room}>
+      <GroupInside liveId={liveId} roomId={roomId} name={name} staff me={me} offset={offset} onLeave={onLeave} leaveLabel="العودة للفصل الرئيسي" />
+    </LiveRoomProvider>
   );
 }
 

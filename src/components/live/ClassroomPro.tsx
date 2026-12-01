@@ -262,21 +262,6 @@ export function ClassroomStatus() {
   );
 }
 
-/** Until LiveKit's signal connection succeeds, nothing else is shown: no tool may look usable before it. */
-export function ConnectingScreen({ error, renderError }: { error: string; renderError: (message: string) => ReactNode }) {
-  const state = useConnectionState();
-  if (state === ConnectionState.Connected || state === ConnectionState.Reconnecting || state === ConnectionState.SignalReconnecting) return null;
-  return (
-    <div dir="rtl" className="kqc" style={{ display: 'grid', placeItems: 'center', padding: 16 }}>
-      <style>{KQC_CSS}</style>
-      <div style={{ maxWidth: 540, width: '100%', display: 'grid', gap: 12, textAlign: 'center' }}>
-        {error ? renderError(error) : <><span className="kq-spin" style={{ display: 'inline-block', margin: '0 auto', width: 36, height: 36, borderRadius: '50%', border: '3px solid rgba(201,164,92,.25)', borderTopColor: '#c9a45c' }} />
-          <p style={{ margin: 0 }}>جاري الاتصال بخادم البث…</p></>}
-      </div>
-    </div>
-  );
-}
-
 const STATE_KEY: Record<string, ConnState> = {
   [ConnectionState.Connected]: 'connected', [ConnectionState.Connecting]: 'connecting', [ConnectionState.Reconnecting]: 'reconnecting',
   [ConnectionState.SignalReconnecting]: 'signalReconnecting', [ConnectionState.Disconnected]: 'disconnected',

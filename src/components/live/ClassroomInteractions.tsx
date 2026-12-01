@@ -1,8 +1,8 @@
 'use client';
 
-import { useCallback, useEffect, useState, type CSSProperties, type ReactNode } from 'react';
-import { useConnectionState, useRoomContext } from '@livekit/components-react';
-import { ConnectionState, RoomEvent, type Participant } from 'livekit-client';
+import { useCallback, useEffect, useState, type CSSProperties } from 'react';
+import { useRoomContext } from '@livekit/components-react';
+import { RoomEvent, type Participant } from 'livekit-client';
 import { Share2, Smile } from 'lucide-react';
 
 const REACTION_TOPIC = 'kq-reaction';
@@ -71,10 +71,4 @@ export function Reactions({ send }: { send: (emoji: string) => Promise<void> }) 
       onClick={() => { setError(''); void send(emoji).catch(e => setError(e instanceof Error ? e.message : 'تعذّر إرسال التفاعل')); }}>{emoji}</button>)}
     {error && <span role="alert" style={{ fontSize: 12, color: '#fca5a5' }}>{error}</span>}
   </div>;
-}
-
-/** Classroom tools appear only once the LiveKit signal connection really succeeded. */
-export function WhenLiveConnected({ children }: { children: ReactNode }) {
-  const state = useConnectionState();
-  return state === ConnectionState.Connected || state === ConnectionState.Reconnecting || state === ConnectionState.SignalReconnecting ? <>{children}</> : null;
 }
